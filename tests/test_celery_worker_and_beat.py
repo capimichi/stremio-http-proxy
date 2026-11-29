@@ -1,5 +1,8 @@
+import click
+import pytest
+
 from stremio_http_proxy.command.beat_command import BeatCommand
-from stremio_http_proxy.command.worker_command import WorkerCommand
+from stremio_http_proxy.command.worker_command import WorkerCommand, _validate_autoscale
 from stremio_http_proxy.worker import celery_app
 
 
@@ -24,8 +27,53 @@ def test_worker_and_beat_commands():
     assert beat_cmd.command_name == "beat"
 
 
+def test_worker_command_exposes_pool_options():
+    params = {param.name for param in WorkerCommand().to_click_command().params}
+
+    assert {"concurrency", "autoscale", "pool", "queues", "loglevel"} <= params
+
+
+def test_worker_argv_without_autoscale():
+    argv = WorkerCommand().build_argv(concurrency=3, queues="downloads", loglevel="info")
+
+    assert argv == ["worker", "--loglevel=info", "--queues=downloads", "--concurrency=3"]
+
+
+def test_worker_argv_autoscale_replaces_concurrency():
+    argv = WorkerCommand().build_argv(
+        concurrency=3, queues="downloads", loglevel="info", autoscale="6,1"
+    )
+
+    assert "--autoscale=6,1" in argv
+    assert not any(arg.startswith("--concurrency") for arg in argv)
+
+
+def test_worker_argv_with_prefork_pool():
+    argv = WorkerCommand().build_argv(
+        queues="downloads", loglevel="info", autoscale="6,1", pool="prefork"
+    )
+
+    assert "--pool=prefork" in argv
+
+
+def test_worker_argv_rejects_autoscale_on_non_prefork_pool():
+    with pytest.raises(click.UsageError):
+        WorkerCommand().build_argv(
+            queues="downloads", loglevel="info", autoscale="6,1", pool="threads"
+        )
+
+
+def test_autoscale_validation():
+    assert _validate_autoscale(None, None, None) is None
+    assert _validate_autoscale(None, None, "6,1") == "6,1"
+    assert _validate_autoscale(None, None, " 6 , 1 ") == "6,1"
+
+    for invalid in ("6", "6,1,2", "a,1", "1,6", "6,0", "-1,2"):
+        with pytest.raises(click.BadParameter):
+            _validate_autoscale(None, None, invalid)
+
+
 def test_celery_worker_safety_configuration():
     assert celery_app.conf.task_time_limit == 7200
     assert celery_app.conf.task_soft_time_limit == 7000
     assert celery_app.conf.broker_transport_options.get("visibility_timeout") == 14400
-

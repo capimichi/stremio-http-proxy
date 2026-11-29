@@ -141,6 +141,11 @@ Le variabili possono essere impostate in un file `.env` o iniettate via containe
 | `LOCAL_CACHE_MAX_AGE_DAYS` | `7` | Giorni massimi di conservazione di un file non utilizzato |
 | `DOWNLOAD_MAX_ATTEMPTS` | `3` | Tentativi massimi per il download di un flusso fallito |
 | `NEXT_EPISODE_PREFETCH_ENABLED`| `true` | Abilita il prefetch automatico dell'episodio successivo |
+| `WORKER_CONCURRENCY` | `2` | Processi worker Celery; ignorato quando `WORKER_AUTOSCALE` è impostato |
+| `WORKER_AUTOSCALE` | - | Range `MAX,MIN` del pool prefork: parte da `MIN` e cresce solo con task in coda (es. `6,1`) |
+| `WORKER_POOL` | `prefork` | Implementazione del pool Celery (`prefork`, `threads`, ...); l'autoscale richiede `prefork` |
+| `AUTOSCALE_KEEPALIVE` | `30` | Secondi di inattività prima che il pool torni a `MIN` processi |
+| `CELERY_VISIBILITY_TIMEOUT` | `14400` | Secondi dopo i quali un task non confermato torna in coda dopo un crash |
 
 ---
 
@@ -181,6 +186,12 @@ docker compose up --build
 Per scalare il numero di download worker:
 ```bash
 docker compose up --build -d --scale stremio-http-proxy-worker=2
+```
+
+Per aumentare il parallelismo mantenendo un solo processo a riposo, usa l'autoscale
+(range `MAX,MIN`, solo pool `prefork`):
+```bash
+WORKER_AUTOSCALE=6,1 docker compose up --build -d
 ```
 
 ---
