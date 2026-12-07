@@ -60,6 +60,8 @@ class StreamRewriteService:
                     title = self._extract_title(updated)
                     poster = self._extract_poster(updated)
                     index = self._extract_index(updated)
+                    filename = self._extract_filename(updated)
+                    video_size = self._extract_video_size(updated)
                     self._mark_cached_if_ready(updated, raw_url, index, content_id)
                     is_cached = bool(isinstance(updated.get("_meta"), dict) and updated["_meta"].get("cached"))
                     effective_http_index = (
@@ -76,6 +78,8 @@ class StreamRewriteService:
                         content_type,
                         content_id,
                         is_cached=is_cached,
+                        filename=filename,
+                        video_size=video_size,
                     )
 
                 if isinstance(updated.get("_meta"), dict):
@@ -90,6 +94,8 @@ class StreamRewriteService:
             title = self._extract_title(updated)
             poster = self._extract_poster(updated)
             index = self._extract_index(updated)
+            filename = self._extract_filename(updated)
+            video_size = self._extract_video_size(updated)
             self._mark_cached_if_ready(updated, torrent_link, index, content_id)
             is_cached = bool(isinstance(updated.get("_meta"), dict) and updated["_meta"].get("cached"))
             effective_index = (
@@ -120,6 +126,8 @@ class StreamRewriteService:
                 content_type,
                 content_id,
                 is_cached=is_cached,
+                filename=filename,
+                video_size=video_size,
             )
             rewritten_streams.append(updated)
             link_to_entries.setdefault(torrent_link, []).append(updated)
@@ -269,19 +277,28 @@ class StreamRewriteService:
         infohash = extract_infohash(torrent_link)
         normalized = normalize_infohash(infohash) if infohash else None
 
-        cache_key = self.cache_manager.build_cache_key(torrent_link, index)
+        # Content lookup first: the legacy (fileIdx + 1) key can point at the
+        # wrong file when the torrent's native order differs from TorrServer's.
         is_ready = False
         cache_index = None
-        if cache_key is not None and self.cache_manager.is_ready(cache_key):
-            is_ready = True
-            if hasattr(self.cache_manager, "parse_cache_key"):
-                _, cache_index = self.cache_manager.parse_cache_key(cache_key)
-        elif normalized and content_id and hasattr(self.cache_manager, "get_ready_entry_by_content"):
+        if normalized and content_id and hasattr(self.cache_manager, "get_ready_entry_by_content"):
             entry = self.cache_manager.get_ready_entry_by_content(normalized, content_id)
-            if entry is not None:
+            if entry is not None and isinstance(getattr(entry, "cache_index", None), int):
                 is_ready = True
                 cache_index = entry.cache_index
-        elif normalized and content_id and self.cache_manager.is_content_ready(normalized, content_id):
+
+        if not is_ready:
+            cache_key = (
+                self.cache_manager.build_cache_key(torrent_link, index)
+                if index is not None or normalized is None
+                else None
+            )
+            if cache_key is not None and self.cache_manager.is_ready(cache_key):
+                is_ready = True
+                if hasattr(self.cache_manager, "parse_cache_key"):
+                    _, cache_index = self.cache_manager.parse_cache_key(cache_key)
+
+        if not is_ready and normalized and content_id and self.cache_manager.is_content_ready(normalized, content_id):
             is_ready = True
 
         if not is_ready:
@@ -349,6 +366,8 @@ class StreamRewriteService:
                         "title": self._extract_title(stream),
                         "poster": self._extract_poster(stream),
                         "index": self._extract_index(stream),
+                        "filename": self._extract_filename(stream),
+                        "video_size": self._extract_video_size(stream),
                     }
                 )
             else:
@@ -360,6 +379,8 @@ class StreamRewriteService:
                             "title": self._extract_title(stream),
                             "poster": self._extract_poster(stream),
                             "index": self._extract_index(stream) or 0,
+                            "filename": self._extract_filename(stream),
+                            "video_size": self._extract_video_size(stream),
                         }
                     )
         return candidates
@@ -433,6 +454,25 @@ class StreamRewriteService:
             return None
         return value + 1
 
+    def _extract_filename(self, stream: dict) -> str | None:
+        behavior_hints = stream.get("behaviorHints")
+        if isinstance(behavior_hints, dict):
+            value = behavior_hints.get("filename")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _extract_video_size(self, stream: dict) -> int | None:
+        behavior_hints = stream.get("behaviorHints")
+        if not isinstance(behavior_hints, dict):
+            return None
+        value = behavior_hints.get("videoSize")
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return None
+
     def _build_playback_url(
         self,
         link: str,
@@ -443,6 +483,8 @@ class StreamRewriteService:
         content_type: str | None,
         content_id: str | None,
         is_cached: bool = False,
+        filename: str | None = None,
+        video_size: int | None = None,
     ) -> str:
         params = {"link": link}
         if title:
@@ -457,4 +499,8 @@ class StreamRewriteService:
             params["content_type"] = content_type
         if content_id:
             params["content_id"] = content_id
+        if filename:
+            params["filename"] = filename
+        if video_size:
+            params["video_size"] = str(video_size)
         return f"{self.public_base_url}/play?{urlencode(params)}"

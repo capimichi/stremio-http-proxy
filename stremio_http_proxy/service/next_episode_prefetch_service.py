@@ -1,11 +1,11 @@
-from typing import Any
-
 import httpx
 from injector import inject
 
 from stremio_http_proxy.client.upstream_client import UpstreamClient
+from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
+from stremio_http_proxy.service.file_resolver_service import FileResolverService
 from stremio_http_proxy.service.stream_rewrite_service import StreamRewriteService
 
 
@@ -21,6 +21,7 @@ class NextEpisodePrefetchService:
         stream_limit: int = 3,
         target_completed_per_episode: int = 1,
         delay_seconds: int = 120,
+        file_resolver_service: FileResolverService | None = None,
     ):
         self.upstream_client = upstream_client
         self.stream_rewrite_service = stream_rewrite_service
@@ -30,6 +31,7 @@ class NextEpisodePrefetchService:
         self.stream_limit = stream_limit
         self.target_completed_per_episode = target_completed_per_episode
         self.delay_seconds = delay_seconds
+        self.file_resolver_service = file_resolver_service
 
     def schedule_prefetch(
         self,
@@ -132,17 +134,32 @@ class NextEpisodePrefetchService:
 
         enqueued_count = 0
         for candidate in candidates:
+            resolved_index = candidate.get("index")
+            link = candidate["link"]
+            if self.file_resolver_service is not None and not link.startswith(("http://", "https://")):
+                target = build_file_target(
+                    index=candidate.get("index"),
+                    filename=candidate.get("filename"),
+                    video_size=candidate.get("video_size"),
+                    content_id=content_id,
+                    content_type=content_type,
+                )
+                resolved = await self.file_resolver_service.resolve(link, target)
+                if resolved is None:
+                    continue
+                resolved_index = resolved.file_id
+
             if self.cache_manager and hasattr(self.cache_manager, "build_cache_key") and hasattr(self.cache_manager, "is_candidate_attempted"):
-                cache_key = self.cache_manager.build_cache_key(candidate["link"], candidate.get("index"))
+                cache_key = self.cache_manager.build_cache_key(link, resolved_index)
                 if cache_key and self.cache_manager.is_candidate_attempted(cache_key):
                     continue
 
             await self.download_queue_service.enqueue_download(
-                link=candidate["link"],
+                link=link,
                 title=candidate.get("title"),
                 poster=candidate.get("poster"),
                 category=category,
-                index=candidate.get("index"),
+                index=resolved_index,
                 priority=20,
                 trigger="next_episode_prefetch",
                 content_type=content_type,

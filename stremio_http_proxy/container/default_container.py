@@ -27,6 +27,7 @@ from stremio_http_proxy.repository.playback_history_repository import PlaybackHi
 from stremio_http_proxy.service.hub_service import HubService
 from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
+from stremio_http_proxy.service.file_resolver_service import FileResolverService
 from stremio_http_proxy.task.enrich_media_metadata_task import EnrichMediaMetadataTask
 
 from stremio_http_proxy.service.basic_auth_service import BasicAuthService
@@ -156,6 +157,7 @@ class DefaultContainer:
             self.torrserver_basic_auth_password,
             internal_base_url=self.torrserver_internal_url,
         )
+        file_resolver_service = FileResolverService(torrserver_client, logger_factory)
         db_manager = DbManager(sqlite_path=self.sqlite_path, db_url=self.database_url)
         cache_manager = CacheManager(
             self.local_cache_dir,
@@ -220,6 +222,7 @@ class DefaultContainer:
             stream_limit=self.next_episode_prefetch_stream_limit,
             target_completed_per_episode=self.prefetch_target_completed_per_episode,
             delay_seconds=self.prefetch_delay_seconds,
+            file_resolver_service=file_resolver_service,
         )
 
         task_registry = TaskRegistry()
@@ -261,6 +264,7 @@ class DefaultContainer:
         playback_history_repository = PlaybackHistoryRepository(db_manager)
         playback_controller = PlaybackController(
             torrserver_client,
+            file_resolver_service,
             cache_service,
             download_queue_service,
             next_episode_prefetch_service,
@@ -282,6 +286,7 @@ class DefaultContainer:
         self.injector.binder.bind(LoggerFactory, to=logger_factory)
         self.injector.binder.bind(RedisCacheManager, to=redis_cache_manager)
         self.injector.binder.bind(TorrServerClient, to=torrserver_client)
+        self.injector.binder.bind(FileResolverService, to=file_resolver_service)
         self.injector.binder.bind(UpstreamClient, to=upstream_client)
         self.injector.binder.bind(StreamRewriteService, to=stream_rewrite_service)
         self.injector.binder.bind(DbManager, to=db_manager)

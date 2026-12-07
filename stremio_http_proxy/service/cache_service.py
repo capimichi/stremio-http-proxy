@@ -39,15 +39,16 @@ class CacheService:
         if not self.cache_enabled:
             return None
 
-        # 1. Exact match by (link, index)
-        cache_key = self.cache_manager.build_cache_key(link, index)
+        # 1. Exact match by (link, index). Torrent entries always have a real
+        #    TorrServer index (>= 1); a missing one must not match the ":0" key.
+        infohash = extract_infohash(link)
+        cache_key = None if infohash and index is None else self.cache_manager.build_cache_key(link, index)
         if cache_key is not None and self.cache_manager.is_ready(cache_key):
-            infohash, cache_index = self.cache_manager.parse_cache_key(cache_key)
-            return self._build_signed_cache_url(infohash, cache_index)
+            infohash_part, cache_index = self.cache_manager.parse_cache_key(cache_key)
+            return self._build_signed_cache_url(infohash_part, cache_index)
 
         # 2. Fallback match by content_id if available
         if content_id and hasattr(self.cache_manager, "get_ready_entry_by_content"):
-            infohash = extract_infohash(link)
             if infohash:
                 entry = self.cache_manager.get_ready_entry_by_content(infohash, content_id)
                 if entry is not None:

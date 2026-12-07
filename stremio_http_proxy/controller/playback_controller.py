@@ -1,18 +1,17 @@
 import asyncio
-import os
-from typing import Any
-import urllib.parse
 
 from fastapi import APIRouter
 from fastapi.responses import RedirectResponse
 from injector import inject
 
 from stremio_http_proxy.client.torrserver_client import TorrServerClient
+from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.service.cache_service import CacheService
 from stremio_http_proxy.helper.hash_helper import extract_infohash
 from stremio_http_proxy.repository.playback_history_repository import PlaybackHistoryRepository
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
+from stremio_http_proxy.service.file_resolver_service import FileResolverService
 from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 from stremio_http_proxy.service.next_episode_prefetch_service import NextEpisodePrefetchService
 
@@ -22,6 +21,7 @@ class PlaybackController:
     def __init__(
         self,
         torrserver_client: TorrServerClient,
+        file_resolver_service: FileResolverService,
         cache_service: CacheService,
         download_queue_service: DownloadQueueService,
         next_episode_prefetch_service: NextEpisodePrefetchService,
@@ -31,6 +31,7 @@ class PlaybackController:
     ):
         self.logger = logger_factory.get_logger("stremio_http_proxy.api", "api.log")
         self.torrserver_client = torrserver_client
+        self.file_resolver_service = file_resolver_service
         self.cache_service = cache_service
         self.download_queue_service = download_queue_service
         self.next_episode_prefetch_service = next_episode_prefetch_service
@@ -51,38 +52,59 @@ class PlaybackController:
         index: int | None = None,
         content_type: str | None = None,
         content_id: str | None = None,
+        filename: str | None = None,
+        video_size: int | None = None,
     ) -> RedirectResponse:
-        self._record_playback(link, title, poster, category, index, content_type, content_id)
-        cached_route = self._get_cached_route(link, index, content_id=content_id)
+        is_http = link.startswith(("http://", "https://"))
+
+        # Cheap local-cache check first: a ready entry for this content can be
+        # served without waiting for TorrServer metadata.
+        if is_http or content_id:
+            fast_route = self._get_cached_route(link, index if is_http else None, content_id=content_id)
+            if fast_route is not None:
+                self._record_playback(link, title, poster, category, index, content_type, content_id)
+                self._schedule_prefetch(content_type, content_id, category)
+                return RedirectResponse(url=fast_route, status_code=307)
+
+        resolved = None
+        if not is_http:
+            target = build_file_target(
+                index=index,
+                filename=filename,
+                video_size=video_size,
+                content_id=content_id,
+                content_type=content_type,
+            )
+            resolved = await self.file_resolver_service.resolve(link, target)
+
+        effective_index = resolved.file_id if resolved is not None else index
+        self._record_playback(link, title, poster, category, effective_index, content_type, content_id)
+
+        # Without a confident resolution the legacy index may point at another
+        # episode, so only trust content-based cache lookups in that case.
+        cache_index = effective_index
+        if resolved is None and not is_http and content_id:
+            cache_index = None
+        cached_route = self._get_cached_route(link, cache_index, content_id=content_id)
         if cached_route is not None:
             self._schedule_prefetch(content_type, content_id, category)
             return RedirectResponse(url=cached_route, status_code=307)
 
         # Non-torrent direct HTTP / HLS streams
-        if link.startswith(("http://", "https://")):
+        if is_http:
             self._schedule_prefetch(content_type, content_id, category)
             self._schedule_downloads(link, title, poster, category, index, content_type, content_id)
             return RedirectResponse(url=link, status_code=307)
 
-        if hasattr(self.torrserver_client, "resolve_file_index"):
-            index = await self.torrserver_client.resolve_file_index(
-                link,
-                index=index,
-                content_id=content_id,
-                content_type=content_type,
-                title=title,
-                poster=poster,
-                category=category,
-            )
-        elif index is None or index <= 0:
-            index = 1
+        play_index = resolved.file_id if resolved is not None else (index if index is not None and index > 0 else 1)
 
         self._schedule_prefetch(content_type, content_id, category)
-        self._schedule_initialization(link, title, poster, category, index)
-        self._schedule_downloads(link, title, poster, category, index, content_type, content_id)
+        self._schedule_initialization(link, title, poster, category, play_index)
+        if resolved is not None:
+            self._schedule_downloads(link, title, poster, category, resolved.file_id, content_type, content_id)
 
         return RedirectResponse(
-            url=self.torrserver_client.build_play_url(link, title, poster, category, index),
+            url=self.torrserver_client.build_play_url(link, title, poster, category, play_index),
             status_code=307,
         )
 

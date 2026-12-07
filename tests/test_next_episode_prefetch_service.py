@@ -2,6 +2,8 @@ import asyncio
 
 import httpx
 
+from stremio_http_proxy.enum.file_match_strategy_enum import FileMatchStrategyEnum
+from stremio_http_proxy.model.resolved_file import ResolvedFile
 from stremio_http_proxy.service.next_episode_prefetch_service import NextEpisodePrefetchService
 from stremio_http_proxy.service.stream_rewrite_service import StreamRewriteService
 
@@ -283,3 +285,73 @@ def test_prefetch_preserves_exact_upstream_order_and_allows_zero_seeders():
     assert queue.calls[0]["link"] == "a" * 40
     assert queue.calls[0]["title"].startswith("Italian Low Seeders")
 
+
+
+class FakeFileResolverService:
+    def __init__(self, resolved_by_link: dict[str, int | None]):
+        self.resolved_by_link = resolved_by_link
+        self.targets = []
+
+    async def resolve(self, link: str, target) -> ResolvedFile | None:
+        self.targets.append((link, target))
+        file_id = self.resolved_by_link.get(link)
+        if file_id is None:
+            return None
+        return ResolvedFile(
+            file_id=file_id,
+            path="resolved.mkv",
+            length=None,
+            score=100,
+            strategy=FileMatchStrategyEnum.FILENAME_EXACT,
+        )
+
+
+def test_prefetch_enqueues_resolved_indices():
+    queue = FakeDownloadQueueService()
+    resolver = FakeFileResolverService(
+        {
+            "0" * 40: 4,
+            "1" * 40: 5,
+            "2" * 40: 7,
+        }
+    )
+    service = NextEpisodePrefetchService(
+        SeederUpstreamClient(),
+        StreamRewriteService("http://localhost:8691", FakeCacheManager()),
+        queue,
+        cache_manager=FakeDetailedCacheManager(),
+        enabled=True,
+        target_completed_per_episode=2,
+        file_resolver_service=resolver,
+    )
+
+    asyncio.run(service.enqueue_next_episode("series", "tt123:1:1", "tv"))
+
+    assert [call["link"] for call in queue.calls] == ["0" * 40, "1" * 40]
+    assert [call["index"] for call in queue.calls] == [4, 5]
+    assert resolver.targets[0][1].content_id == "tt123:1:2"
+
+
+def test_prefetch_skips_unresolved_candidates():
+    queue = FakeDownloadQueueService()
+    resolver = FakeFileResolverService(
+        {
+            "0" * 40: None,
+            "1" * 40: 5,
+            "2" * 40: 7,
+        }
+    )
+    service = NextEpisodePrefetchService(
+        SeederUpstreamClient(),
+        StreamRewriteService("http://localhost:8691", FakeCacheManager()),
+        queue,
+        cache_manager=FakeDetailedCacheManager(),
+        enabled=True,
+        target_completed_per_episode=2,
+        file_resolver_service=resolver,
+    )
+
+    asyncio.run(service.enqueue_next_episode("series", "tt123:1:1", "tv"))
+
+    assert [call["link"] for call in queue.calls] == ["1" * 40, "2" * 40]
+    assert [call["index"] for call in queue.calls] == [5, 7]

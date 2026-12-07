@@ -359,7 +359,7 @@ async def test_stream_rewrite_http_streams():
 async def test_stream_rewrite_puts_cached_streams_at_the_top():
     cached_hash = "a" * 40
     other_hash = "b" * 40
-    cache_manager = FakeCacheManager(ready_cache_keys={f"{cached_hash}:0"})
+    cache_manager = FakeCacheManager(ready_cache_keys={f"{cached_hash}:1"})
 
     service = StreamRewriteService(
         public_base_url="http://localhost:8691",
@@ -369,7 +369,7 @@ async def test_stream_rewrite_puts_cached_streams_at_the_top():
     payload = {
         "streams": [
             {"name": "Stream 1", "infoHash": other_hash, "title": "Other Torrent"},
-            {"name": "Stream 2", "infoHash": cached_hash, "title": "Cached Torrent"},
+            {"name": "Stream 2", "infoHash": cached_hash, "fileIdx": 0, "title": "Cached Torrent"},
             {"name": "Stream 3", "url": "https://example.com/stream.mp4", "title": "HTTP Stream"},
         ]
     }
@@ -713,3 +713,50 @@ def test_extract_download_candidates_includes_http_streams():
     assert candidates[0]["link"] == "magnet:?xt=urn:btih:ABC"
     assert candidates[1]["link"] == "https://stream.example.com/playlist.m3u8"
     assert candidates[1]["title"] == "HLS Stream - Community HLS" or "HLS Stream" in candidates[1]["title"]
+
+
+@pytest.mark.asyncio
+async def test_stream_rewrite_forwards_filename_and_video_size_to_playback():
+    service = StreamRewriteService("http://localhost:8691", FakeCacheManager())
+    payload = {
+        "streams": [
+            {
+                "title": "demo",
+                "magnet": "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+                "fileIdx": 0,
+                "behaviorHints": {
+                    "filename": "Show.S06E05.1080p.mkv",
+                    "videoSize": 1563521487,
+                },
+            }
+        ]
+    }
+
+    rewritten = await service.rewrite(payload, category="tv", content_type="series", content_id="tt2861424:6:5")
+
+    url = rewritten["streams"][0]["url"]
+    assert "filename=Show.S06E05.1080p.mkv" in url
+    assert "video_size=1563521487" in url
+
+
+def test_extract_download_candidates_includes_filename_and_video_size():
+    service = StreamRewriteService("http://localhost:8691", FakeCacheManager())
+    payload = {
+        "streams": [
+            {
+                "title": "demo",
+                "magnet": "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+                "fileIdx": 0,
+                "behaviorHints": {
+                    "filename": "Show.S06E05.1080p.mkv",
+                    "videoSize": 1563521487,
+                },
+            }
+        ]
+    }
+
+    candidates = service.extract_download_candidates(payload)
+
+    assert candidates[0]["filename"] == "Show.S06E05.1080p.mkv"
+    assert candidates[0]["video_size"] == 1563521487
+    assert candidates[0]["index"] == 1

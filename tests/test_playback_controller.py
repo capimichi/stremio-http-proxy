@@ -3,7 +3,9 @@ from urllib.parse import parse_qs, urlparse
 
 from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.controller.playback_controller import PlaybackController
+from stremio_http_proxy.enum.file_match_strategy_enum import FileMatchStrategyEnum
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
+from stremio_http_proxy.model.resolved_file import ResolvedFile
 
 
 class FakeTorrServerClient(TorrServerClient):
@@ -33,6 +35,26 @@ class FakeTorrServerClient(TorrServerClient):
 
     def build_play_url(self, link: str, title=None, poster=None, category=None, index=None) -> str:
         return f"http://localhost:8090/stream?link={link}&play=true&index={index}"
+
+
+class FakeFileResolverService:
+    def __init__(self, resolved_indices: dict[str, int] | None = None, default_index: int | None = None):
+        self.resolved_indices = resolved_indices or {}
+        self.default_index = default_index
+
+    async def resolve(self, link: str, target) -> ResolvedFile | None:
+        file_id = self.resolved_indices.get(target.content_id or "", target.file_index)
+        if file_id is None:
+            file_id = self.default_index
+        if file_id is None:
+            return None
+        return ResolvedFile(
+            file_id=file_id,
+            path="resolved.mkv",
+            length=None,
+            score=100,
+            strategy=FileMatchStrategyEnum.FILENAME_EXACT,
+        )
 
 
 class FakeCacheService:
@@ -79,6 +101,7 @@ class DummyTask:
 def build_controller(tmp_path, ready=False, ready_keys=None):
     return PlaybackController(
         FakeTorrServerClient(),
+        FakeFileResolverService(resolved_indices={"tt7587890:1:2": 2}),
         FakeCacheService(ready=ready, ready_keys=ready_keys),
         FakeDownloadQueueService(),
         FakeNextEpisodePrefetchService(),
@@ -173,6 +196,7 @@ def test_playback_controller_redirects_to_cache_using_content_id_fallback(tmp_pa
 
     controller = PlaybackController(
         FakeTorrServerClient(),
+        FakeFileResolverService(default_index=9),
         FakeContentIdCacheService(),
         FakeDownloadQueueService(),
         FakeNextEpisodePrefetchService(),
