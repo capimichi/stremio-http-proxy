@@ -52,6 +52,11 @@ class StreamRewriteService:
             if not isinstance(stream, dict):
                 rewritten_streams.append(stream)
                 continue
+            if not self._has_playable_target(stream):
+                # Some upstream addons inject placeholder cards (donation
+                # requests, ads) that have neither a URL nor an infohash and
+                # therefore cannot be played. Hide them from Stremio.
+                continue
             torrent_link = self._extract_torrent_link(stream)
             if torrent_link is None:
                 updated = dict(stream)
@@ -384,6 +389,15 @@ class StreamRewriteService:
                         }
                     )
         return candidates
+
+    def _has_playable_target(self, stream: dict) -> bool:
+        if self._extract_torrent_link(stream):
+            return True
+        for key in ("url", "ytId", "externalUrl"):
+            value = stream.get(key)
+            if isinstance(value, str) and value.strip():
+                return True
+        return False
 
     def _extract_torrent_link(self, stream: dict) -> str | None:
         candidates = [

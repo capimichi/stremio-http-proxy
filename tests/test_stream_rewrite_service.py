@@ -760,3 +760,25 @@ def test_extract_download_candidates_includes_filename_and_video_size():
     assert candidates[0]["filename"] == "Show.S06E05.1080p.mkv"
     assert candidates[0]["video_size"] == 1563521487
     assert candidates[0]["index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_rewrite_drops_unplayable_donation_cards():
+    service = StreamRewriteService("http://localhost:8691", FakeCacheManager())
+    payload = {
+        "streams": [
+            {
+                "name": "Il Corsaro Viola ",
+                "description": "Clicca qui per sostenere i server (20/23€ questo mese)",
+                "behaviorHints": {"filename": " Clicca qui per sostenere i server (20/23€ questo mese)"},
+            },
+            {"name": "HLS", "url": "https://cdn.example/live.m3u8"},
+            {"name": "YouTube", "ytId": "abc123"},
+            {"name": "External", "externalUrl": "https://example.com/watch"},
+            {"name": "Torrent", "infoHash": "ABCDEF1234567890ABCDEF1234567890ABCDEF12", "fileIdx": 0},
+        ]
+    }
+
+    rewritten = await service.rewrite(payload, category="movie", content_id="tt1067106")
+
+    assert [s.get("name") for s in rewritten["streams"]] == ["HLS", "YouTube", "External", "Torrent"]
