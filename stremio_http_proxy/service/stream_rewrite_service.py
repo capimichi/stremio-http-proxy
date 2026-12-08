@@ -393,7 +393,9 @@ class StreamRewriteService:
     def _has_playable_target(self, stream: dict) -> bool:
         if self._extract_torrent_link(stream):
             return True
-        for key in ("url", "ytId", "externalUrl"):
+        # externalUrl alone is a link to open in a browser, not a playable
+        # stream: upstream addons use it for donation/ads placeholder cards.
+        for key in ("url", "ytId"):
             value = stream.get(key)
             if isinstance(value, str) and value.strip():
                 return True

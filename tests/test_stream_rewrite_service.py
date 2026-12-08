@@ -772,13 +772,17 @@ async def test_stream_rewrite_drops_unplayable_donation_cards():
                 "description": "Clicca qui per sostenere i server (20/23€ questo mese)",
                 "behaviorHints": {"filename": " Clicca qui per sostenere i server (20/23€ questo mese)"},
             },
+            {
+                "name": "Donation",
+                "description": "Clicca qui per sostenere i server",
+                "externalUrl": "https://icv.stremio-italia.eu/donation.html",
+            },
             {"name": "HLS", "url": "https://cdn.example/live.m3u8"},
             {"name": "YouTube", "ytId": "abc123"},
-            {"name": "External", "externalUrl": "https://example.com/watch"},
             {"name": "Torrent", "infoHash": "ABCDEF1234567890ABCDEF1234567890ABCDEF12", "fileIdx": 0},
         ]
     }
 
     rewritten = await service.rewrite(payload, category="movie", content_id="tt1067106")
 
-    assert [s.get("name") for s in rewritten["streams"]] == ["HLS", "YouTube", "External", "Torrent"]
+    assert [s.get("name") for s in rewritten["streams"]] == ["HLS", "YouTube", "Torrent"]
