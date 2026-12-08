@@ -221,7 +221,9 @@ class PlaybackController:
         index: int | None,
     ) -> None:
         try:
-            await self.torrserver_client.add_torrent(link, title, poster, category)
+            status = await self.torrserver_client.get_torrent_status(link)
+            if not (status and status.get("file_stats")):
+                await self.torrserver_client.add_torrent(link, title, poster, category)
             await self.torrserver_client.preload(link, title, poster, category, index)
         except Exception:
             self.logger.exception("Unable to initialize TorrServer playback")

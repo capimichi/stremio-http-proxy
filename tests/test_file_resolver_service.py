@@ -7,9 +7,15 @@ from stremio_http_proxy.service.file_resolver_service import FileResolverService
 
 
 class FakeTorrServerClient:
-    def __init__(self, responses: list[dict | None]):
+    def __init__(self, responses: list[dict | None], statuses: list[dict | None] | None = None):
         self.responses = list(responses)
+        self.statuses = list(statuses or [])
         self.calls = 0
+
+    async def get_torrent_status(self, link: str, timeout: float | None = None) -> dict | None:
+        if not self.statuses:
+            return None
+        return self.statuses.pop(0)
 
     async def add_and_get_status(self, link: str, timeout: float | None = None) -> dict | None:
         self.calls += 1
@@ -18,9 +24,40 @@ class FakeTorrServerClient:
         return self.responses.pop(0)
 
 
-def build_service(tmp_path, responses: list[dict | None]) -> FileResolverService:
-    service = FileResolverService(FakeTorrServerClient(responses), LoggerFactory(str(tmp_path)))
+class FakeRedisCacheManager:
+    def __init__(self, lock_available: bool = True):
+        self.values: dict = {}
+        self.lock_available = lock_available
+        self.deleted: list[str] = []
+
+    async def get(self, key: str):
+        return self.values.get(key)
+
+    async def set(self, key: str, value, ttl_seconds: int | None = None) -> bool:
+        self.values[key] = value
+        return True
+
+    async def set_if_absent(self, key: str, value, ttl_seconds: int) -> bool:
+        return self.lock_available
+
+    async def delete(self, key: str) -> bool:
+        self.deleted.append(key)
+        return True
+
+
+def build_service(
+    tmp_path,
+    responses: list[dict | None],
+    statuses: list[dict | None] | None = None,
+    redis_cache_manager=None,
+) -> FileResolverService:
+    service = FileResolverService(
+        FakeTorrServerClient(responses, statuses),
+        LoggerFactory(str(tmp_path)),
+        redis_cache_manager,
+    )
     service.POLL_INTERVAL_SECONDS = 0
+    service.WAIT_INTERVAL_SECONDS = 0
     return service
 
 
@@ -189,3 +226,90 @@ def test_resolve_polls_until_metadata_is_available(tmp_path):
     assert resolved is not None
     assert resolved.file_id == 3
     assert service.torrserver_client.calls == 2
+
+
+def test_resolve_uses_existing_torrent_status_without_add(tmp_path):
+    files = [{"id": 3, "path": "Show.S01E03.mkv"}, {"id": 4, "path": "Show.S01E04.mkv"}]
+    service = build_service(tmp_path, [], statuses=[{"file_stats": files}])
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert resolved is not None and resolved.file_id == 3
+    assert service.torrserver_client.calls == 0
+
+
+def test_resolve_waits_for_concurrent_add_without_adding(tmp_path):
+    files = [{"id": 3, "path": "Show.S01E03.mkv"}, {"id": 4, "path": "Show.S01E04.mkv"}]
+    redis = FakeRedisCacheManager(lock_available=False)
+    service = build_service(
+        tmp_path, [], statuses=[None, {"file_stats": files}], redis_cache_manager=redis
+    )
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert resolved is not None and resolved.file_id == 3
+    assert service.torrserver_client.calls == 0
+    assert redis.deleted == []
+
+
+def test_resolve_adds_once_when_lock_is_acquired(tmp_path):
+    files = [{"id": 3, "path": "Show.S01E03.mkv"}, {"id": 4, "path": "Show.S01E04.mkv"}]
+    redis = FakeRedisCacheManager(lock_available=True)
+    service = build_service(
+        tmp_path, [{"file_stats": files}], statuses=[None], redis_cache_manager=redis
+    )
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert resolved is not None and resolved.file_id == 3
+    assert service.torrserver_client.calls == 1
+    assert redis.deleted == ["torrserver:add:abc"]
+
+
+def test_resolve_returns_none_when_waiter_times_out(tmp_path):
+    redis = FakeRedisCacheManager(lock_available=False)
+    service = build_service(tmp_path, [], statuses=[None] * 20, redis_cache_manager=redis)
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert resolved is None
+    assert service.torrserver_client.calls == 0
+
+
+def test_resolve_uses_cached_resolution_without_touching_torrserver(tmp_path):
+    files = [{"id": 3, "path": "Show.S01E03.mkv"}, {"id": 4, "path": "Show.S01E04.mkv"}]
+    redis = FakeRedisCacheManager()
+    service = build_service(
+        tmp_path, [], statuses=[{"file_stats": files}], redis_cache_manager=redis
+    )
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    first = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    class ExplodingClient:
+        async def get_torrent_status(self, link, timeout=None):
+            raise AssertionError("status must not be called on cache hit")
+
+        async def add_and_get_status(self, link, timeout=None):
+            raise AssertionError("add must not be called on cache hit")
+
+    service.torrserver_client = ExplodingClient()
+    second = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert second == first
+
+
+def test_resolve_does_not_cache_unresolved_result(tmp_path):
+    redis = FakeRedisCacheManager()
+    service = build_service(tmp_path, [None], statuses=[None], redis_cache_manager=redis)
+    service.MAX_ATTEMPTS = 1
+    target = build_file_target(content_id="tt3749900:1:3", content_type="series")
+
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+
+    assert resolved is None
+    assert redis.values == {}

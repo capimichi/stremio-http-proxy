@@ -157,7 +157,7 @@ class DefaultContainer:
             self.torrserver_basic_auth_password,
             internal_base_url=self.torrserver_internal_url,
         )
-        file_resolver_service = FileResolverService(torrserver_client, logger_factory)
+        file_resolver_service = FileResolverService(torrserver_client, logger_factory, redis_cache_manager)
         db_manager = DbManager(sqlite_path=self.sqlite_path, db_url=self.database_url)
         cache_manager = CacheManager(
             self.local_cache_dir,
@@ -223,6 +223,7 @@ class DefaultContainer:
             target_completed_per_episode=self.prefetch_target_completed_per_episode,
             delay_seconds=self.prefetch_delay_seconds,
             file_resolver_service=file_resolver_service,
+            redis_cache_manager=redis_cache_manager,
         )
 
         task_registry = TaskRegistry()

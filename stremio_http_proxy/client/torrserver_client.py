@@ -58,6 +58,27 @@ class TorrServerClient:
 
         return text
 
+    async def get_torrent_status(self, link: str, timeout: float | None = None) -> dict | None:
+        # Read-only status lookup: unlike "add" it does not create or touch the
+        # torrent, so it is safe to call on every playback request.
+        infohash = extract_infohash(link)
+        if not infohash:
+            return None
+        payload = {"action": "get", "hash": infohash}
+        try:
+            async with httpx.AsyncClient(
+                base_url=self.internal_base_url,
+                timeout=timeout or self.timeout_seconds,
+                auth=self.auth,
+                transport=self.transport,
+            ) as client:
+                response = await client.post("/torrents", json=payload)
+                if response.status_code >= 400:
+                    return None
+                return response.json() if response.content else None
+        except Exception:
+            return None
+
     async def add_and_get_status(self, link: str, timeout: float | None = None) -> dict | None:
         link = self.enrich_link(link)
         payload = {"action": "add", "link": link, "save_to_db": False}

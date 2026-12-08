@@ -35,6 +35,41 @@ async def test_redis_cache_manager_get_and_set(logger_factory):
 
 
 @pytest.mark.asyncio
+async def test_redis_cache_manager_set_if_absent(logger_factory):
+    mock_redis = AsyncMock()
+    mock_redis.set.return_value = True
+
+    manager = RedisCacheManager(
+        redis_url="redis://localhost:6379/0",
+        logger_factory=logger_factory,
+        enabled=True,
+        redis_client=mock_redis,
+    )
+
+    assert await manager.set_if_absent("prefetch:lock:tt123:1:2", "1", 180) is True
+    mock_redis.set.assert_awaited_once_with("prefetch:lock:tt123:1:2", '"1"', ex=180, nx=True)
+
+    mock_redis.set.return_value = None
+    assert await manager.set_if_absent("prefetch:lock:tt123:1:2", "1", 180) is False
+
+
+@pytest.mark.asyncio
+async def test_redis_cache_manager_set_if_absent_fails_open(logger_factory):
+    mock_redis = AsyncMock()
+    mock_redis.set.side_effect = ConnectionError("Redis down")
+
+    manager = RedisCacheManager(
+        redis_url="redis://localhost:6379/0",
+        logger_factory=logger_factory,
+        enabled=True,
+        redis_client=mock_redis,
+    )
+
+    # Locking is best-effort: an unavailable Redis must not block the prefetch.
+    assert await manager.set_if_absent("prefetch:lock:tt123:1:2", "1", 180) is True
+
+
+@pytest.mark.asyncio
 async def test_redis_cache_manager_disabled(logger_factory):
     mock_redis = AsyncMock()
     manager = RedisCacheManager(
@@ -48,6 +83,7 @@ async def test_redis_cache_manager_disabled(logger_factory):
     assert await manager.set("key", "val") is False
     assert await manager.delete("key") is False
     assert await manager.exists("key") is False
+    assert await manager.set_if_absent("key", "val", 60) is True
     mock_redis.get.assert_not_called()
     mock_redis.set.assert_not_called()
 

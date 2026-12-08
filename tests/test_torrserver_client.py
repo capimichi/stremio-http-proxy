@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 
 import httpx
 
@@ -179,3 +180,37 @@ def test_build_stream_url_ignores_zero_or_negative_index():
 
     url_positive = client.build_play_url("magnet:?xt=urn:btih:abc", index=5)
     assert "index=5" in url_positive
+
+
+def test_get_torrent_status_posts_read_only_action_get():
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(await request.aread())
+        return httpx.Response(
+            200,
+            json={"hash": "abc", "file_stats": [{"id": 1, "path": "Show.S01E01.mkv"}]},
+            request=request,
+        )
+
+    client = TorrServerClient("http://localhost:8090", 20, transport=httpx.MockTransport(handler))
+
+    result = asyncio.run(client.get_torrent_status("magnet:?xt=urn:btih:abc", timeout=2))
+
+    assert captured["payload"] == {"action": "get", "hash": "abc"}
+    assert result["file_stats"] == [{"id": 1, "path": "Show.S01E01.mkv"}]
+
+
+def test_get_torrent_status_returns_none_when_torrent_is_unknown():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, request=request)
+
+    client = TorrServerClient("http://localhost:8090", 20, transport=httpx.MockTransport(handler))
+
+    assert asyncio.run(client.get_torrent_status("magnet:?xt=urn:btih:abc")) is None
+
+
+def test_get_torrent_status_returns_none_without_infohash():
+    client = TorrServerClient("http://localhost:8090", 20)
+
+    assert asyncio.run(client.get_torrent_status("https://example.com/stream.m3u8")) is None

@@ -1,5 +1,4 @@
 import json
-import logging
 from typing import Any
 
 from injector import inject
@@ -62,6 +61,20 @@ class RedisCacheManager:
         except Exception as e:
             self.logger.warning("Redis set error for key %s: %s", key, e)
             return False
+
+    async def set_if_absent(self, key: str, value: Any, ttl_seconds: int) -> bool:
+        # Returns True when the caller acquired the key. Redis is the prefetch
+        # lock backend, so when caching is disabled or unavailable we fail open
+        # and let the caller proceed without mutual exclusion.
+        if not self.enabled:
+            return True
+        try:
+            client = self._get_client()
+            serialized = json.dumps(value)
+            return bool(await client.set(key, serialized, ex=ttl_seconds, nx=True))
+        except Exception as e:
+            self.logger.warning("Redis set_if_absent error for key %s: %s", key, e)
+            return True
 
     async def delete(self, key: str) -> bool:
         if not self.enabled:

@@ -4,12 +4,16 @@ from injector import inject
 from stremio_http_proxy.client.upstream_client import UpstreamClient
 from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
 from stremio_http_proxy.service.file_resolver_service import FileResolverService
 from stremio_http_proxy.service.stream_rewrite_service import StreamRewriteService
 
 
 class NextEpisodePrefetchService:
+    PREFETCH_LOCK_KEY_PREFIX = "prefetch:lock"
+    PREFETCH_LOCK_TTL_SECONDS = 180
+
     @inject
     def __init__(
         self,
@@ -22,6 +26,7 @@ class NextEpisodePrefetchService:
         target_completed_per_episode: int = 1,
         delay_seconds: int = 120,
         file_resolver_service: FileResolverService | None = None,
+        redis_cache_manager: RedisCacheManager | None = None,
     ):
         self.upstream_client = upstream_client
         self.stream_rewrite_service = stream_rewrite_service
@@ -32,6 +37,7 @@ class NextEpisodePrefetchService:
         self.target_completed_per_episode = target_completed_per_episode
         self.delay_seconds = delay_seconds
         self.file_resolver_service = file_resolver_service
+        self.redis_cache_manager = redis_cache_manager
 
     def schedule_prefetch(
         self,
@@ -113,6 +119,24 @@ class NextEpisodePrefetchService:
         if not self.enabled:
             return False
 
+        # Identical prefetch tasks (one per /play burst) run concurrently. The
+        # lock makes "check existing copies + enqueue one" atomic, so only the
+        # first task for an episode downloads; the others skip immediately.
+        lock_key = f"{self.PREFETCH_LOCK_KEY_PREFIX}:{content_id}"
+        if not await self._acquire_lock(lock_key):
+            return False
+        try:
+            return await self._enqueue_candidate_locked(content_type, content_id, category, stream_payload)
+        finally:
+            await self._release_lock(lock_key)
+
+    async def _enqueue_candidate_locked(
+        self,
+        content_type: str,
+        content_id: str,
+        category: str | None,
+        stream_payload: dict | None,
+    ) -> bool:
         if self.cache_manager and hasattr(self.cache_manager, "count_active_or_ready_for_content"):
             active_or_ready = self.cache_manager.count_active_or_ready_for_content(content_id)
             if active_or_ready >= self.target_completed_per_episode:
@@ -180,6 +204,16 @@ class NextEpisodePrefetchService:
         if not content_type or not content_id:
             return
         await self.enqueue_candidate_for_content(content_type, content_id, category)
+
+    async def _acquire_lock(self, key: str) -> bool:
+        if self.redis_cache_manager is None:
+            return True
+        return await self.redis_cache_manager.set_if_absent(key, "1", self.PREFETCH_LOCK_TTL_SECONDS)
+
+    async def _release_lock(self, key: str) -> None:
+        if self.redis_cache_manager is None:
+            return
+        await self.redis_cache_manager.delete(key)
 
     def _build_next_content_ids(self, content_id: str | None) -> list[str]:
         if not isinstance(content_id, str) or not content_id.strip():

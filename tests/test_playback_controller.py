@@ -33,6 +33,9 @@ class FakeTorrServerClient(TorrServerClient):
             ]
         }
 
+    async def get_torrent_status(self, link: str, timeout=None) -> dict | None:
+        return None
+
     def build_play_url(self, link: str, title=None, poster=None, category=None, index=None) -> str:
         return f"http://localhost:8090/stream?link={link}&play=true&index={index}"
 
@@ -345,3 +348,21 @@ def test_playback_controller_enqueues_different_torrent_even_if_episode_cached_o
     assert len(controller.download_queue_service.calls) == 1
 
 
+
+
+def test_playback_controller_skips_add_when_torrent_already_loaded(tmp_path):
+    controller = build_controller(tmp_path)
+
+    async def status_loaded(link: str, timeout=None):
+        return {"file_stats": [{"id": 1, "path": "Show.mkv"}]}
+
+    controller.torrserver_client.get_torrent_status = status_loaded
+
+    asyncio.run(
+        controller._initialize_in_background("magnet:?xt=urn:btih:abc", "demo", None, "movie", 18)
+    )
+
+    assert controller.torrserver_client.added == []
+    assert controller.torrserver_client.preloaded == [
+        ("magnet:?xt=urn:btih:abc", "demo", None, "movie", 18)
+    ]

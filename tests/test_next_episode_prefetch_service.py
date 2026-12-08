@@ -1,6 +1,7 @@
 import asyncio
 
 import httpx
+import pytest
 
 from stremio_http_proxy.enum.file_match_strategy_enum import FileMatchStrategyEnum
 from stremio_http_proxy.model.resolved_file import ResolvedFile
@@ -200,7 +201,7 @@ def test_prefetch_skips_if_target_completed_already_reached():
 
 
 def test_schedule_prefetch_validates_and_delegates():
-    from unittest.mock import patch, MagicMock
+    from unittest.mock import patch
 
     class FakeSchedulingCacheManager:
         def __init__(self):
@@ -355,3 +356,79 @@ def test_prefetch_skips_unresolved_candidates():
 
     assert [call["link"] for call in queue.calls] == ["1" * 40, "2" * 40]
     assert [call["index"] for call in queue.calls] == [5, 7]
+
+
+class FakeLockRedisCacheManager:
+    def __init__(self, grants=None):
+        self.grants = list(grants or [])
+        self.held = False
+        self.deleted = []
+
+    async def set_if_absent(self, key: str, value, ttl_seconds: int) -> bool:
+        if self.grants:
+            return self.grants.pop(0)
+        if self.held:
+            return False
+        self.held = True
+        return True
+
+    async def delete(self, key: str) -> bool:
+        self.deleted.append(key)
+        self.held = False
+        return True
+
+
+class ExplodingUpstreamClient:
+    async def get_json(self, path: str, query_params=None) -> dict:
+        raise AssertionError(f"upstream must not be called: {path}")
+
+
+class FailingUpstreamClient:
+    async def get_json(self, path: str, query_params=None) -> dict:
+        raise RuntimeError("boom")
+
+
+def build_lock_service(queue, locks, upstream=None):
+    return NextEpisodePrefetchService(
+        upstream or SeederUpstreamClient(),
+        StreamRewriteService("http://localhost:8691", FakeCacheManager()),
+        queue,
+        cache_manager=FakeDetailedCacheManager(),
+        enabled=True,
+        target_completed_per_episode=1,
+        redis_cache_manager=locks,
+    )
+
+
+def test_prefetch_lock_prevents_duplicate_enqueue_for_same_episode():
+    queue = FakeDownloadQueueService()
+    locks = FakeLockRedisCacheManager(grants=[True, False])
+    service = build_lock_service(queue, locks)
+
+    first = asyncio.run(service.enqueue_candidate_for_content("series", "tt123:1:2", "tv"))
+    second = asyncio.run(service.enqueue_candidate_for_content("series", "tt123:1:2", "tv"))
+
+    assert first is True
+    assert second is False
+    assert len(queue.calls) == 1
+    assert locks.deleted == ["prefetch:lock:tt123:1:2"]
+
+
+def test_prefetch_skips_upstream_when_lock_is_busy():
+    queue = FakeDownloadQueueService()
+    locks = FakeLockRedisCacheManager(grants=[False])
+    service = build_lock_service(queue, locks, upstream=ExplodingUpstreamClient())
+
+    assert asyncio.run(service.enqueue_candidate_for_content("series", "tt123:1:2", "tv")) is False
+    assert queue.calls == []
+
+
+def test_prefetch_releases_lock_on_error():
+    queue = FakeDownloadQueueService()
+    locks = FakeLockRedisCacheManager()
+    service = build_lock_service(queue, locks, upstream=FailingUpstreamClient())
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(service.enqueue_candidate_for_content("series", "tt123:1:2", "tv"))
+
+    assert locks.deleted == ["prefetch:lock:tt123:1:2"]
