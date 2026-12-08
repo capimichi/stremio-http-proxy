@@ -237,6 +237,7 @@ class DefaultContainer:
             gpu_enabled=self.optimize_media_gpu_enabled,
             vaapi_device=self.optimize_media_vaapi_device,
             preset=self.optimize_media_preset,
+            redis_cache_manager=redis_cache_manager,
         )
         enrich_media_metadata_task = EnrichMediaMetadataTask(media_metadata_service)
         download_media_task = DownloadMediaTask(
@@ -251,6 +252,7 @@ class DefaultContainer:
             progress_log_interval_seconds=self.download_progress_log_interval_seconds,
             prefetch_min_progress_bytes=self.download_prefetch_min_progress_bytes,
             next_episode_prefetch_service=next_episode_prefetch_service,
+            redis_cache_manager=redis_cache_manager,
         )
         cleanup_cache_task = CleanupCacheTask(cache_manager)
 

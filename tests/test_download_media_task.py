@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -259,3 +258,98 @@ def test_should_retry_falls_back_to_default_when_entry_has_no_max_attempts():
 
 def test_should_retry_skips_when_entry_is_missing():
     assert _should_retry(None) is False
+
+
+class FakeRedisLock:
+    def __init__(self, acquired: bool):
+        self.acquired = acquired
+        self.deleted: list[str] = []
+
+    async def set_if_absent(self, key: str, value, ttl_seconds: int) -> bool:
+        return self.acquired
+
+    async def delete(self, key: str) -> bool:
+        self.deleted.append(key)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_download_media_task_skips_duplicate_when_lock_already_held(fake_logger_factory):
+    torrserver_client = MagicMock()
+    cache_manager = MagicMock()
+    cache_manager.is_ready.return_value = False
+    cache_manager.get_entry.return_value = CacheEntry(
+        cache_key="hash123:1",
+        infohash="hash123",
+        cache_index=1,
+        source_link="magnet:?xt=urn:btih:hash123",
+        file_path="/tmp/test",
+        tmp_path="/tmp/test.tmp",
+    )
+    task = DownloadMediaTask(
+        torrserver_client,
+        cache_manager,
+        fake_logger_factory,
+        redis_cache_manager=FakeRedisLock(acquired=False),
+    )
+    task._download_torrent = AsyncMock()
+
+    result = await task.execute("hash123:1")
+
+    assert result is True
+    task._download_torrent.assert_not_called()
+    cache_manager.mark_downloading.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_media_task_skips_when_entry_is_optimizing(fake_logger_factory):
+    torrserver_client = MagicMock()
+    cache_manager = MagicMock()
+    cache_manager.is_ready.return_value = False
+    cache_manager.get_entry.return_value = CacheEntry(
+        cache_key="hash123:1",
+        infohash="hash123",
+        cache_index=1,
+        status=CacheEntryStatusEnum.OPTIMIZING,
+        source_link="magnet:?xt=urn:btih:hash123",
+        file_path="/tmp/test",
+        tmp_path="/tmp/test.tmp",
+    )
+    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory)
+    task._download_torrent = AsyncMock()
+
+    result = await task.execute("hash123:1")
+
+    assert result is True
+    task._download_torrent.assert_not_called()
+    cache_manager.mark_downloading.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_http_rejects_incomplete_response(fake_logger_factory, tmp_path):
+    cache_manager = MagicMock()
+    cache_manager.prepare_download_path.return_value = tmp_path / "1.part"
+    cache_manager.get_min_cache_size.return_value = 0
+    task = DownloadMediaTask(MagicMock(), cache_manager, fake_logger_factory)
+
+    response = MagicMock()
+    response.headers = {"content-length": "1000"}
+    response.raise_for_status = MagicMock()
+
+    async def aiter_bytes():
+        yield b"partial data"
+
+    response.aiter_bytes = aiter_bytes
+
+    stream_cm = MagicMock()
+    stream_cm.__aenter__ = AsyncMock(return_value=response)
+    stream_cm.__aexit__ = AsyncMock(return_value=False)
+    client = MagicMock()
+    client.stream.return_value = stream_cm
+    client_cm = MagicMock()
+    client_cm.__aenter__ = AsyncMock(return_value=client)
+    client_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("stremio_http_proxy.task.download_media_task.httpx.AsyncClient", return_value=client_cm):
+        with pytest.raises(RuntimeError, match="incompleto"):
+            await task._download_http("hash123:1", "http://upstream.example/video")

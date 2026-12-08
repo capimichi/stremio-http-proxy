@@ -10,6 +10,7 @@ from stremio_http_proxy.enum.optimize_media_target_enum import OptimizeMediaTarg
 from stremio_http_proxy.helper.media_type_helper import detect_media_type
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.task.abstract_task import AbstractTask
 
 
@@ -19,6 +20,10 @@ COMPATIBLE_EXTENSIONS = {"mp4", "mkv", "webm"}
 class OptimizeMediaTask(AbstractTask):
     task_name = "stremio_http_proxy.task.optimize_media_task"
     name = "optimize_media"
+
+    OPTIMIZE_LOCK_KEY_PREFIX = "optimize:lock"
+    OPTIMIZE_LOCK_TTL_SECONDS = 10800
+    MIN_PACKET_RATIO = 0.8
 
     @inject
     def __init__(
@@ -30,6 +35,7 @@ class OptimizeMediaTask(AbstractTask):
         gpu_enabled: bool = True,
         vaapi_device: str = "/dev/dri/renderD128",
         preset: str = "ultrafast",
+        redis_cache_manager: RedisCacheManager | None = None,
     ):
         self.cache_manager = cache_manager
         self.logger = logger_factory.get_logger("stremio_http_proxy.optimize_media", "optimize_media.log")
@@ -38,6 +44,7 @@ class OptimizeMediaTask(AbstractTask):
         self.gpu_enabled = gpu_enabled
         self.vaapi_device = vaapi_device
         self.preset = preset
+        self.redis_cache_manager = redis_cache_manager
 
     async def run(self, arguments: dict[str, Any] | str | None = None, *args: Any, **kwargs: Any) -> bool:
         cache_key = None
@@ -64,6 +71,23 @@ class OptimizeMediaTask(AbstractTask):
             self.logger.info("Cache entry %s status is %s (neither optimizing nor ready), skipping optimization", cache_key, status_val)
             return True
 
+        # Only one optimization may run per cache key: duplicate Celery
+        # deliveries share the same .opt temp path and would corrupt it.
+        lock_key = f"{self.OPTIMIZE_LOCK_KEY_PREFIX}:{cache_key}"
+        if self.redis_cache_manager is not None:
+            if not await self.redis_cache_manager.set_if_absent(
+                lock_key, "1", self.OPTIMIZE_LOCK_TTL_SECONDS
+            ):
+                self.logger.info("Optimization for %s already in progress, skipping duplicate task", cache_key)
+                return True
+            try:
+                return await self._run_locked(cache_key, entry)
+            finally:
+                await self.redis_cache_manager.delete(lock_key)
+
+        return await self._run_locked(cache_key, entry)
+
+    async def _run_locked(self, cache_key: str, entry: Any) -> bool:
         infohash, index = self.cache_manager.parse_cache_key(cache_key)
         media_path = self.cache_manager._media_path(infohash, index)
         if not media_path.exists():
@@ -73,14 +97,111 @@ class OptimizeMediaTask(AbstractTask):
         orig_size = media_path.stat().st_size
 
         if not self.optimize_media_enabled or self.optimize_media_target == OptimizeMediaTargetEnum.NONE:
+            if not await self._is_media_healthy(media_path):
+                self._mark_integrity_failed(cache_key, entry, "downloaded media")
+                return False
             self.logger.info("Optimization is disabled via config, marking %s ready (%s bytes)", cache_key, orig_size)
             self.cache_manager.mark_ready(cache_key, orig_size)
             return True
 
         if self.optimize_media_target == OptimizeMediaTargetEnum.COMPATIBLE:
-            return await self._run_compatible_optimization(cache_key, media_path, orig_size)
+            return await self._run_compatible_optimization(cache_key, entry, media_path, orig_size)
 
-        return await self._run_web_ready_optimization(cache_key, media_path, orig_size)
+        return await self._run_web_ready_optimization(cache_key, entry, media_path, orig_size)
+
+    async def _is_media_healthy(self, media_path: Path) -> bool:
+        # Cheap demux-only integrity check: if the file has far fewer packets
+        # than its duration implies, it was truncated or corrupted while being
+        # downloaded/remuxed and must not be served.
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=codec_type,avg_frame_rate,r_frame_rate,nb_read_packets,duration:format=duration",
+            "-of", "json",
+            str(media_path),
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await proc.communicate()
+        except Exception as e:
+            self.logger.warning("Integrity probe failed for %s: %s", media_path, e)
+            return False
+
+        if proc.returncode != 0:
+            self.logger.warning(
+                "Integrity probe could not read %s: %s",
+                media_path,
+                stderr.decode("utf-8", errors="ignore")[-300:],
+            )
+            return False
+
+        try:
+            probe_data = json.loads(stdout.decode("utf-8", errors="ignore"))
+        except Exception:
+            return False
+
+        streams = probe_data.get("streams") or []
+        if not streams:
+            return True
+
+        video = streams[0]
+        packets = self._to_float(video.get("nb_read_packets"))
+        duration = (
+            self._to_float((probe_data.get("format") or {}).get("duration"))
+            or self._to_float(video.get("duration"))
+        )
+        fps = self._parse_frame_rate(video.get("avg_frame_rate")) or self._parse_frame_rate(video.get("r_frame_rate"))
+        if packets is None or not duration or not fps:
+            return True
+
+        expected = duration * fps
+        if expected > 0 and packets < expected * self.MIN_PACKET_RATIO:
+            self.logger.warning(
+                "Media %s failed integrity check: %s video packets, expected about %s",
+                media_path,
+                int(packets),
+                int(expected),
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _to_float(value: Any) -> float | None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_frame_rate(value: Any) -> float | None:
+        if not isinstance(value, str):
+            return None
+        numerator, separator, denominator = value.partition("/")
+        if not separator:
+            return OptimizeMediaTask._to_float(value)
+        try:
+            num = float(numerator)
+            den = float(denominator)
+        except (TypeError, ValueError):
+            return None
+        if den == 0:
+            return None
+        return num / den
+
+    def _mark_integrity_failed(self, cache_key: str, entry: Any, source: str) -> None:
+        attempt = (getattr(entry, "attempt", 0) or 0) + 1
+        self.cache_manager.mark_failed(
+            cache_key,
+            f"Integrità del media non valida ({source}): download incompleto o corrotto",
+            attempt,
+        )
 
     async def _probe_media(self, media_path: Path) -> dict | None:
         cmd = [
@@ -149,12 +270,15 @@ class OptimizeMediaTask(AbstractTask):
         )
         return is_already_fully_web_ready, is_video_web_ready, is_audio_web_ready
 
-    async def _run_web_ready_optimization(self, cache_key: str, media_path: Path, orig_size: int) -> bool:
+    async def _run_web_ready_optimization(self, cache_key: str, entry: Any, media_path: Path, orig_size: int) -> bool:
         _, ext = detect_media_type(media_path)
         probe_data = await self._probe_media(media_path)
         is_fully_ready, is_video_ready, is_audio_ready = self._analyze_streams(probe_data, ext)
 
         if is_fully_ready:
+            if not await self._is_media_healthy(media_path):
+                self._mark_integrity_failed(cache_key, entry, "downloaded media")
+                return False
             self.cache_manager.mark_ready(cache_key, orig_size)
             self.logger.info("Media %s is already web-ready MP4 (size: %s bytes)", cache_key, orig_size)
             return True
@@ -188,21 +312,13 @@ class OptimizeMediaTask(AbstractTask):
             success = await self._run_ffmpeg(cmd_cpu)
 
         if success and temp_mp4_path.exists() and temp_mp4_path.stat().st_size > 0:
-            temp_mp4_path.replace(media_path)
-            try:
-                media_path.chmod(0o666)
-            except Exception:
-                pass
-            new_size = media_path.stat().st_size
-            self.cache_manager.mark_ready(cache_key, new_size)
-            self.logger.info("Media %s successfully optimized to web-ready MP4 (size: %s bytes)", cache_key, new_size)
-            return True
-        else:
-            if temp_mp4_path.exists():
-                temp_mp4_path.unlink(missing_ok=True)
-            self.cache_manager.mark_ready(cache_key, orig_size)
-            self.logger.error("Failed to optimize media %s to MP4; original file preserved and marked ready", cache_key)
-            return False
+            return await self._finalize_optimized(
+                cache_key, entry, media_path, temp_mp4_path, orig_size, "web-ready MP4"
+            )
+
+        if temp_mp4_path.exists():
+            temp_mp4_path.unlink(missing_ok=True)
+        return await self._keep_original_or_fail(cache_key, entry, media_path, orig_size)
 
     def _build_ffmpeg_cmd(
         self,
@@ -251,7 +367,7 @@ class OptimizeMediaTask(AbstractTask):
         cmd.extend(["-movflags", "+faststart", str(dest)])
         return cmd
 
-    async def _run_compatible_optimization(self, cache_key: str, media_path: Path, orig_size: int) -> bool:
+    async def _run_compatible_optimization(self, cache_key: str, entry: Any, media_path: Path, orig_size: int) -> bool:
         self.logger.info("Starting compatible MKV optimization for %s...", cache_key)
         temp_mkv_path = media_path.with_suffix(".opt.mkv")
 
@@ -266,21 +382,13 @@ class OptimizeMediaTask(AbstractTask):
             success = await self._transcode_full_fallback(media_path, temp_mkv_path)
 
         if success and temp_mkv_path.exists() and temp_mkv_path.stat().st_size > 0:
-            temp_mkv_path.replace(media_path)
-            try:
-                media_path.chmod(0o666)
-            except Exception:
-                pass
-            new_size = media_path.stat().st_size
-            self.cache_manager.mark_ready(cache_key, new_size)
-            self.logger.info("Media %s successfully optimized to compatible MKV (size: %s bytes)", cache_key, new_size)
-            return True
-        else:
-            if temp_mkv_path.exists():
-                temp_mkv_path.unlink(missing_ok=True)
-            self.cache_manager.mark_ready(cache_key, orig_size)
-            self.logger.error("Failed to optimize media %s; original file preserved and marked ready", cache_key)
-            return False
+            return await self._finalize_optimized(
+                cache_key, entry, media_path, temp_mkv_path, orig_size, "compatible MKV"
+            )
+
+        if temp_mkv_path.exists():
+            temp_mkv_path.unlink(missing_ok=True)
+        return await self._keep_original_or_fail(cache_key, entry, media_path, orig_size)
 
     async def _remux_compatible(self, src: Path, dest: Path) -> bool:
         cmd = [
@@ -323,6 +431,49 @@ class OptimizeMediaTask(AbstractTask):
             str(dest),
         ]
         return await self._run_ffmpeg(cmd)
+
+    async def _finalize_optimized(
+        self,
+        cache_key: str,
+        entry: Any,
+        media_path: Path,
+        temp_path: Path,
+        orig_size: int,
+        label: str,
+    ) -> bool:
+        if not await self._is_media_healthy(temp_path):
+            self.logger.error("Optimized media %s failed integrity validation", cache_key)
+            temp_path.unlink(missing_ok=True)
+            if await self._is_media_healthy(media_path):
+                self.cache_manager.mark_ready(cache_key, orig_size)
+                self.logger.error("Kept original media for %s after invalid optimization output", cache_key)
+            else:
+                self._mark_integrity_failed(cache_key, entry, "optimized output and original")
+            return False
+
+        temp_path.replace(media_path)
+        try:
+            media_path.chmod(0o666)
+        except Exception:
+            pass
+        new_size = media_path.stat().st_size
+        self.cache_manager.mark_ready(cache_key, new_size)
+        self.logger.info("Media %s successfully optimized to %s (size: %s bytes)", cache_key, label, new_size)
+        return True
+
+    async def _keep_original_or_fail(
+        self,
+        cache_key: str,
+        entry: Any,
+        media_path: Path,
+        orig_size: int,
+    ) -> bool:
+        if await self._is_media_healthy(media_path):
+            self.cache_manager.mark_ready(cache_key, orig_size)
+            self.logger.error("Failed to optimize media %s; original file preserved and marked ready", cache_key)
+        else:
+            self._mark_integrity_failed(cache_key, entry, "original")
+        return False
 
     async def _run_ffmpeg(self, cmd: list[str]) -> bool:
         try:

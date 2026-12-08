@@ -5,9 +5,7 @@ import os
 import signal
 import socket
 import time
-from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from celery import shared_task
 import httpx
@@ -17,6 +15,7 @@ from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.task.abstract_task import AbstractTask
 
 logger = logging.getLogger(__name__)
@@ -25,6 +24,9 @@ logger = logging.getLogger(__name__)
 class DownloadMediaTask(AbstractTask):
     task_name = "stremio_http_proxy.task.download_media_task"
     name = "download_media"
+
+    DOWNLOAD_LOCK_KEY_PREFIX = "download:lock"
+    DOWNLOAD_LOCK_EXTRA_TTL_SECONDS = 600
 
     @inject
     def __init__(
@@ -40,6 +42,7 @@ class DownloadMediaTask(AbstractTask):
         progress_log_interval_seconds: int = 5,
         prefetch_min_progress_bytes: int = 1048576,
         next_episode_prefetch_service: Any = None,
+        redis_cache_manager: RedisCacheManager | None = None,
     ):
         self.torrserver_client = torrserver_client
         self.cache_manager = cache_manager
@@ -54,6 +57,7 @@ class DownloadMediaTask(AbstractTask):
         self.progress_log_interval_seconds = progress_log_interval_seconds
         self.prefetch_min_progress_bytes = prefetch_min_progress_bytes
         self.next_episode_prefetch_service = next_episode_prefetch_service
+        self.redis_cache_manager = redis_cache_manager
 
     def run(self, *args: Any, **kwargs: Any) -> bool:
         cache_key = args[0] if args else kwargs.get("cache_key")
@@ -71,6 +75,38 @@ class DownloadMediaTask(AbstractTask):
         if not entry or not entry.source_link:
             self.logger.warning("Cache entry %s has no source_link", cache_key)
             return False
+
+        if entry.status == CacheEntryStatusEnum.OPTIMIZING:
+            self.logger.info("Cache entry %s is being optimized, skipping duplicate download", cache_key)
+            return True
+
+        # Duplicate Celery deliveries (playback bursts, retries) must not run
+        # concurrently on the same cache key: they share the same .part path
+        # and would corrupt each other's output.
+        lock_key = f"{self.DOWNLOAD_LOCK_KEY_PREFIX}:{cache_key}"
+        if self.redis_cache_manager is not None:
+            lock_ttl = self.max_total_seconds + self.DOWNLOAD_LOCK_EXTRA_TTL_SECONDS
+            if not await self.redis_cache_manager.set_if_absent(lock_key, "1", lock_ttl):
+                self.logger.info("Download for %s already in progress, skipping duplicate task", cache_key)
+                return True
+            try:
+                return await self._execute_locked(cache_key, entry)
+            finally:
+                await self.redis_cache_manager.delete(lock_key)
+
+        return await self._execute_locked(cache_key, entry)
+
+    async def _execute_locked(self, cache_key: str, entry: Any) -> bool:
+        # The entry may have changed while this task was waiting for the lock.
+        if self.cache_manager.is_ready(cache_key):
+            self.logger.info("Cache entry %s became ready before download start, skipping", cache_key)
+            return True
+        fresh_entry = self.cache_manager.get_entry(cache_key)
+        if fresh_entry is not None:
+            entry = fresh_entry
+        if entry.status == CacheEntryStatusEnum.OPTIMIZING:
+            self.logger.info("Cache entry %s is being optimized, skipping duplicate download", cache_key)
+            return True
 
         link = entry.source_link
         attempt = (entry.attempt or 0) + 1
@@ -288,6 +324,11 @@ class DownloadMediaTask(AbstractTask):
                             pct = round(min((downloaded_bytes / expected_bytes) * 100, 100), 2) if expected_bytes else None
                             self.cache_manager.mark_progress(cache_key, downloaded_bytes, expected_bytes, pct, speed)
                             last_progress_log_at = now
+
+        if expected_bytes is not None and downloaded_bytes < expected_bytes:
+            raise RuntimeError(
+                f"Download HTTP incompleto: {downloaded_bytes} byte su {expected_bytes} attesi."
+            )
 
         min_size_bytes = self.cache_manager.get_min_cache_size()
         if downloaded_bytes < min_size_bytes:
