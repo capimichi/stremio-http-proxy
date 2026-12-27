@@ -74,7 +74,7 @@ class HubService:
                     has_optimizing = True
                     if active_stream is None:
                         active_stream = st_data
-                elif entry.status in {CacheEntryStatusEnum.DOWNLOADING, CacheEntryStatusEnum.PROCESSING}:
+                elif entry.status == CacheEntryStatusEnum.DOWNLOADING:
                     has_downloading = True
                     if active_stream is None or (entry.progress_percent or 0) > (active_stream.get("progress_percent") or 0):
                         active_stream = st_data

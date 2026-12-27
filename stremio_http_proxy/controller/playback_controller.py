@@ -163,10 +163,7 @@ class PlaybackController:
     ) -> None:
         if not content_type or not content_id:
             return
-        if hasattr(self.next_episode_prefetch_service, "schedule_prefetch"):
-            self.next_episode_prefetch_service.schedule_prefetch(content_type, content_id, category)
-        elif hasattr(self.next_episode_prefetch_service, "enqueue_next_episode"):
-            asyncio.create_task(self.next_episode_prefetch_service.enqueue_next_episode(content_type, content_id, category))
+        self.next_episode_prefetch_service.schedule_prefetch(content_type, content_id, category)
 
     def _get_cached_route(self, link: str, index: int | None = None, content_id: str | None = None) -> str | None:
         return self.cache_service.get_cached_route(link, index, content_id=content_id)

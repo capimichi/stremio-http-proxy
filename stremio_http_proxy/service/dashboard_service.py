@@ -175,11 +175,10 @@ class DashboardService:
         active_items = []
         for cache_key, entry in all_entries:
             status_counts[entry.status] = status_counts.get(entry.status, 0) + 1
-            if entry.status in {CacheEntryStatusEnum.DOWNLOADING, CacheEntryStatusEnum.PROCESSING, CacheEntryStatusEnum.OPTIMIZING}:
+            if entry.status in {CacheEntryStatusEnum.DOWNLOADING, CacheEntryStatusEnum.OPTIMIZING}:
                 active_downloads += 1
             if entry.status in {
                 CacheEntryStatusEnum.DOWNLOADING,
-                CacheEntryStatusEnum.PROCESSING,
                 CacheEntryStatusEnum.QUEUED,
                 CacheEntryStatusEnum.OPTIMIZING,
             }:
@@ -234,7 +233,6 @@ class DashboardService:
                     (k, e) for k, e in entries
                     if e.status in {
                         CacheEntryStatusEnum.DOWNLOADING,
-                        CacheEntryStatusEnum.PROCESSING,
                         CacheEntryStatusEnum.QUEUED,
                         CacheEntryStatusEnum.OPTIMIZING,
                     }

@@ -220,3 +220,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Stray SQLite path prefix created by misparsed SQLite URLs
+sqlite:/

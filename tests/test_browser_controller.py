@@ -18,7 +18,7 @@ from stremio_http_proxy.service.content_browser_service import ContentBrowserSer
 @pytest.fixture
 def db_manager(tmp_path):
     db_file = tmp_path / "test_browser.db"
-    mgr = DbManager(f"sqlite:///{db_file}")
+    mgr = DbManager(sqlite_path=str(db_file))
     from stremio_http_proxy.entity.base import Base
     with mgr.engine.begin() as conn:
         Base.metadata.create_all(conn)
@@ -205,7 +205,7 @@ async def test_browse_content_deduplication():
     mock_tmdb.get_meta_by_imdb_id = AsyncMock(return_value={"meta": {}})
     mock_rewrite = MagicMock()
     mock_rewrite.rewrite = AsyncMock(side_effect=lambda payload, category, content_type, content_id: payload)
-    mock_rewrite._extract_infohash_from_stream = MagicMock(side_effect=lambda s: s.get("infoHash"))
+    mock_rewrite.extract_infohash_from_stream = MagicMock(side_effect=lambda s: s.get("infoHash"))
 
     service = ContentBrowserService(
         upstream_client=mock_upstream,

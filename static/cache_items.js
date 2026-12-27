@@ -55,7 +55,6 @@ function statusBadgeHtml(status) {
       return `<span class="inline-flex items-center gap-1 rounded-md bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-400 animate-pulse">
         <i class="fa-solid fa-arrow-down text-[9px]"></i> Download
       </span>`;
-    case "processing":
     case "queued":
       return `<span class="inline-flex items-center gap-1 rounded-md bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
         <i class="fa-solid fa-clock text-[9px]"></i> In coda
@@ -162,7 +161,7 @@ function renderTable(payload) {
             class="retry-stream-btn inline-flex items-center justify-center rounded-lg border border-sky-900/40 bg-sky-950/20 hover:bg-sky-900/40 text-sky-400 hover:text-sky-300 p-1.5 transition-colors disabled:opacity-30 disabled:pointer-events-none"
             data-key="${safeCacheKey}"
             title="Rimetti in coda / Riprova download"
-            ${["queued", "downloading", "processing", "optimizing"].includes(d.status) ? "disabled" : ""}
+            ${["queued", "downloading", "optimizing"].includes(d.status) ? "disabled" : ""}
           >
             <i class="fa-solid fa-arrows-rotate text-[11px]"></i>
           </button>

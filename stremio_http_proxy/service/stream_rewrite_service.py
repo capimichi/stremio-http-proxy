@@ -248,8 +248,6 @@ class StreamRewriteService:
             return normalize_infohash(infohash)
         return None
 
-    _extract_infohash_from_stream = extract_infohash_from_stream
-
     def _mark_healthy(self, stream: dict) -> None:
         name = stream.get("name")
         if not isinstance(name, str) or not name.strip():

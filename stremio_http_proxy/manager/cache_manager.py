@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from injector import inject
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
@@ -20,7 +20,6 @@ from stremio_http_proxy.model.download_job import DownloadJob
 OPTIMIZE_LEASE_EXPIRED_ERROR = "Ottimizzazione scaduta: nessun completamento entro il lease"
 DOWNLOADS_IN_PROGRESS_STATUSES = (
     CacheEntryStatusEnum.DOWNLOADING,
-    CacheEntryStatusEnum.PROCESSING,
     CacheEntryStatusEnum.OPTIMIZING,
 )
 ACTIVE_CACHE_STATUSES = (
@@ -264,7 +263,6 @@ class CacheManager:
                 CacheEntryStatusEnum.READY.value,
                 CacheEntryStatusEnum.DOWNLOADING.value,
                 CacheEntryStatusEnum.QUEUED.value,
-                CacheEntryStatusEnum.PROCESSING.value,
                 CacheEntryStatusEnum.OPTIMIZING.value,
             ]
             if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
@@ -298,7 +296,6 @@ class CacheManager:
             if record.status in {
                 CacheEntryStatusEnum.READY,
                 CacheEntryStatusEnum.QUEUED,
-                CacheEntryStatusEnum.PROCESSING,
                 CacheEntryStatusEnum.DOWNLOADING,
                 CacheEntryStatusEnum.OPTIMIZING,
             }:
@@ -361,12 +358,10 @@ class CacheManager:
             records = session.scalars(query).all()
         return [(record.cache_key, self._to_model(record)) for record in records]
 
-
     async def enqueue_download(self, job: DownloadJob) -> bool:
         entry = self.get_entry(job.cache_key)
         if entry.status in {
             CacheEntryStatusEnum.QUEUED,
-            CacheEntryStatusEnum.PROCESSING,
             CacheEntryStatusEnum.DOWNLOADING,
             CacheEntryStatusEnum.OPTIMIZING,
         }:
@@ -437,98 +432,6 @@ class CacheManager:
             available_at=now,
         )
         return await self.enqueue_download(job)
-
-    async def claim_next_download(self, worker_id: str, lease_seconds: int = 180) -> DownloadJob | None:
-        now = time.time()
-        with self.db_manager.session() as session:
-            expired_records = session.scalars(
-                select(CacheEntryRecord).where(
-                    CacheEntryRecord.status.in_([CacheEntryStatusEnum.PROCESSING, CacheEntryStatusEnum.DOWNLOADING]),
-                    CacheEntryRecord.processing_expires_at.is_not(None),
-                    CacheEntryRecord.processing_expires_at <= now,
-                )
-            ).all()
-            for record in expired_records:
-                record.status = CacheEntryStatusEnum.QUEUED
-                record.claimed_at = None
-                record.claimed_by = None
-                record.processing_expires_at = None
-                record.available_at = now
-                self.logger.warning("Requeued expired processing job %s", record.cache_key)
-
-            candidates = session.scalars(
-                select(CacheEntryRecord)
-                .where(
-                    CacheEntryRecord.status == CacheEntryStatusEnum.QUEUED,
-                    or_(CacheEntryRecord.available_at.is_(None), CacheEntryRecord.available_at <= now),
-                )
-                .order_by(CacheEntryRecord.available_at.asc(), CacheEntryRecord.priority.desc(), CacheEntryRecord.created_at.desc())
-            ).all()
-            for record in candidates:
-                claimed = session.execute(
-                    update(CacheEntryRecord)
-                    .where(
-                        CacheEntryRecord.cache_key == record.cache_key,
-                        CacheEntryRecord.status == CacheEntryStatusEnum.QUEUED,
-                    )
-                    .values(
-                        status=CacheEntryStatusEnum.PROCESSING,
-                        claimed_at=now,
-                        claimed_by=worker_id,
-                        processing_expires_at=now + lease_seconds,
-                        last_accessed_at=now,
-                    )
-                )
-                if claimed.rowcount != 1:
-                    continue
-                claimed_record = session.get(CacheEntryRecord, record.cache_key)
-                return self._to_job(claimed_record)
-        return None
-
-    async def acknowledge_download(self, job: DownloadJob) -> None:
-        entry = self.get_entry(job.cache_key)
-        updated = entry.model_copy(
-            update={
-                "claimed_at": None,
-                "claimed_by": None,
-                "processing_expires_at": None,
-                "available_at": None if entry.status == CacheEntryStatusEnum.READY else entry.available_at,
-            }
-        )
-        self._write_entry(job.cache_key, updated)
-
-    async def retry_download(self, job: DownloadJob, delay_seconds: int, error: str) -> None:
-        entry = self.get_entry(job.cache_key)
-        updated = entry.model_copy(
-            update={
-                "status": CacheEntryStatusEnum.QUEUED,
-                "attempt": job.attempt + 1,
-                "available_at": time.time() + delay_seconds,
-                "claimed_at": None,
-                "claimed_by": None,
-                "processing_expires_at": None,
-                "last_error": error,
-            }
-        )
-        self._write_entry(job.cache_key, updated)
-        self.logger.warning("Retrying job %s in %ss: %s", job.job_id, delay_seconds, error)
-
-    async def move_to_dead_letter(self, job: DownloadJob, error: str) -> None:
-        self.mark_failed(job.cache_key, error, job.attempt + 1)
-
-    def touch_processing_lease(self, cache_key: str, worker_id: str, lease_seconds: int = 180) -> None:
-        entry = self.get_entry(cache_key)
-        if entry.claimed_by != worker_id:
-            return
-        now = time.time()
-        updated = entry.model_copy(
-            update={
-                "claimed_at": now,
-                "processing_expires_at": now + lease_seconds,
-                "last_accessed_at": now,
-            }
-        )
-        self._write_entry(cache_key, updated)
 
     def prune(self) -> None:
         self._expire_stuck_optimizing()
@@ -855,28 +758,6 @@ class CacheManager:
             claimed_at=record.claimed_at,
             claimed_by=record.claimed_by,
             processing_expires_at=record.processing_expires_at,
-            last_error=record.last_error,
-        )
-
-    def _to_job(self, record: CacheEntryRecord) -> DownloadJob:
-        content_id = self._resolve_content_id(record.media_item_id)
-        return DownloadJob(
-            job_id=record.cache_key,
-            cache_key=record.cache_key,
-            link=record.source_link or "",
-            title=record.title,
-            poster=record.poster,
-            category=record.category,
-            index=record.cache_index,
-            priority=record.priority or 100,
-            attempt=record.attempt,
-            max_attempts=record.max_attempts or 3,
-            trigger=record.trigger or "playback",
-            content_type=record.content_type,
-            content_id=content_id,
-            media_item_id=record.media_item_id,
-            enqueued_at=record.created_at or time.time(),
-            available_at=record.available_at or time.time(),
             last_error=record.last_error,
         )
 

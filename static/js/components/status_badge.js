@@ -18,7 +18,6 @@ export function statusBadgeHtml(status) {
       return `<span class="inline-flex items-center gap-1 rounded-md bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-400 animate-pulse">
         <i class="fa-solid fa-arrow-down text-[9px]"></i> Download
       </span>`;
-    case "processing":
     case "queued":
       return `<span class="inline-flex items-center gap-1 rounded-md bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
         <i class="fa-solid fa-clock text-[9px]"></i> In coda
