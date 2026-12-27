@@ -16,6 +16,12 @@ class FakeCacheManager:
     def is_ready(self, cache_key: str) -> bool:
         return False
 
+    def count_active_or_ready_for_content(self, content_id: str | int) -> int:
+        return 0
+
+    def is_candidate_attempted(self, cache_key: str) -> bool:
+        return False
+
 
 class FakeUpstreamClient:
     async def get_json(self, path: str, query_params=None) -> dict:
@@ -203,32 +209,21 @@ def test_prefetch_skips_if_target_completed_already_reached():
 def test_schedule_prefetch_validates_and_delegates():
     from unittest.mock import patch
 
-    class FakeSchedulingCacheManager:
-        def __init__(self):
-            self.scheduled = []
-
-        def schedule_prefetch_job(self, content_type, content_id, category, delay_seconds):
-            self.scheduled.append((content_type, content_id, category, delay_seconds))
-            return True
-
-    cache_mgr = FakeSchedulingCacheManager()
     queue = FakeDownloadQueueService()
     service = NextEpisodePrefetchService(
         SeederUpstreamClient(),
         StreamRewriteService("http://localhost:8691", FakeCacheManager()),
         queue,
-        cache_manager=cache_mgr,
+        cache_manager=FakeCacheManager(),
         enabled=True,
         delay_seconds=120,
     )
 
     # 1. Non-series is rejected
     assert service.schedule_prefetch("movie", "tt12345", "movie") is False
-    assert len(cache_mgr.scheduled) == 0
 
     # 2. Non-episode ID is rejected
     assert service.schedule_prefetch("series", "tt12345", "tv") is False
-    assert len(cache_mgr.scheduled) == 0
 
     # 3. Valid series episode is scheduled via Celery
     with patch("stremio_http_proxy.task.fetch_next_episode_task.fetch_next_episode_task.apply_async") as mock_celery:
@@ -239,10 +234,12 @@ def test_schedule_prefetch_validates_and_delegates():
             queue="default",
         )
 
-    # 4. Custom delay is respected and fallback to cache_manager works if Celery fails
-    with patch("stremio_http_proxy.task.fetch_next_episode_task.fetch_next_episode_task.apply_async", side_effect=Exception("celery down")):
-        assert service.schedule_prefetch("series", "tt123:1:2", "tv", delay_seconds=300) is True
-        assert cache_mgr.scheduled == [("series", "tt123:1:2", "tv", 300)]
+    # 4. When Celery dispatch fails, scheduling fails cleanly
+    with patch(
+        "stremio_http_proxy.task.fetch_next_episode_task.fetch_next_episode_task.apply_async",
+        side_effect=Exception("celery down"),
+    ):
+        assert service.schedule_prefetch("series", "tt123:1:1", "tv") is False
 
 
 def test_prefetch_preserves_exact_upstream_order_and_allows_zero_seeders():

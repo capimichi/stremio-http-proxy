@@ -169,10 +169,7 @@ class PlaybackController:
             asyncio.create_task(self.next_episode_prefetch_service.enqueue_next_episode(content_type, content_id, category))
 
     def _get_cached_route(self, link: str, index: int | None = None, content_id: str | None = None) -> str | None:
-        try:
-            return self.cache_service.get_cached_route(link, index, content_id=content_id)
-        except TypeError:
-            return self.cache_service.get_cached_route(link, index)
+        return self.cache_service.get_cached_route(link, index, content_id=content_id)
 
     def _schedule_downloads(
         self,

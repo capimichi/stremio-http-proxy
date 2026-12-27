@@ -1,4 +1,6 @@
 import time
+from collections.abc import Collection
+
 from injector import inject
 from sqlalchemy import delete, desc, func, select
 
@@ -92,19 +94,32 @@ class MediaRepository:
         media_type: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        media_ids: Collection[int] | None = None,
     ) -> list[Media]:
+        if media_ids is not None and not media_ids:
+            return []
         with self.db_manager.session() as session:
             query = select(Media)
             if media_type:
                 query = query.where(Media.type == media_type)
+            if media_ids is not None:
+                query = query.where(Media.id.in_(media_ids))
             query = query.order_by(desc(Media.last_accessed_at)).limit(limit).offset(offset)
             return list(session.scalars(query))
 
-    def count_media(self, media_type: str | None = None) -> int:
+    def count_media(
+        self,
+        media_type: str | None = None,
+        media_ids: Collection[int] | None = None,
+    ) -> int:
+        if media_ids is not None and not media_ids:
+            return 0
         with self.db_manager.session() as session:
             query = select(func.count(Media.id))
             if media_type:
                 query = query.where(Media.type == media_type)
+            if media_ids is not None:
+                query = query.where(Media.id.in_(media_ids))
             return session.scalar(query) or 0
 
     def delete_media(self, media_id: int) -> bool:

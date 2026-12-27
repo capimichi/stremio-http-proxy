@@ -91,7 +91,9 @@ class StreamRewriteService:
                     m_hash = updated["_meta"].get("infohash")
                     m_idx = updated["_meta"].get("cache_index")
                     if m_hash:
-                        seen_cached_keys.add((normalize_infohash(m_hash), m_idx))
+                        normalized_meta_hash = normalize_infohash(m_hash)
+                        if normalized_meta_hash:
+                            seen_cached_keys.add((normalized_meta_hash, m_idx))
 
                 rewritten_streams.append(updated)
                 continue
@@ -120,7 +122,9 @@ class StreamRewriteService:
                 m_hash = updated["_meta"].get("infohash")
                 m_idx = updated["_meta"].get("cache_index")
                 if m_hash:
-                    seen_cached_keys.add((normalize_infohash(m_hash), m_idx))
+                    normalized_meta_hash = normalize_infohash(m_hash)
+                    if normalized_meta_hash:
+                        seen_cached_keys.add((normalized_meta_hash, m_idx))
 
             updated["url"] = self._build_playback_url(
                 torrent_link,
@@ -168,7 +172,9 @@ class StreamRewriteService:
             ready_entries = self.cache_manager.get_ready_entries_by_content(content_id)
             for entry in ready_entries:
                 entry_hash = normalize_infohash(entry.infohash) if entry.infohash else ""
-                if (entry_hash, entry.cache_index) in seen_cached_keys or (entry_hash, None) in seen_cached_keys:
+                if entry_hash and (
+                    (entry_hash, entry.cache_index) in seen_cached_keys or (entry_hash, None) in seen_cached_keys
+                ):
                     continue
                 formatted_sz = format_bytes(entry.size_bytes)
                 syn_title = f"{entry.title or 'Video'}\n💾 {formatted_sz}" if formatted_sz != "N/A" else (entry.title or "Video")
@@ -214,31 +220,26 @@ class StreamRewriteService:
             return True
         if not infohash:
             return False
+        cache_key = f"{infohash}:{index if index is not None else 0}"
+        if self.cache_manager is None:
+            return False
+        if not hasattr(self.cache_manager, "is_ready") or not self.cache_manager.is_ready(cache_key):
+            return False
         if self.optimize_media_target == OptimizeMediaTargetEnum.COMPATIBLE:
-            if self.cache_manager and hasattr(self.cache_manager, "is_ready"):
-                cache_key = f"{infohash}:{index if index is not None else 0}"
-                if self.cache_manager.is_ready(cache_key):
-                    return True
-            if hasattr(self.cache_manager, "_media_path"):
-                try:
-                    media_path = self.cache_manager._media_path(infohash, index or 0)
-                    if media_path and media_path.exists():
-                        return True
-                except Exception:
-                    pass
+            return True
+        if not hasattr(self.cache_manager, "get_media_path"):
             return False
         try:
-            if hasattr(self.cache_manager, "_media_path"):
-                media_path = self.cache_manager._media_path(infohash, index or 0)
-                if media_path and media_path.exists():
-                    from stremio_http_proxy.helper.media_type_helper import detect_media_type
-                    _, ext = detect_media_type(media_path)
-                    return ext in ("mp4", "webm")
+            media_path = self.cache_manager.get_media_path(cache_key)
+            if media_path and media_path.exists():
+                from stremio_http_proxy.helper.media_type_helper import detect_media_type
+                _, ext = detect_media_type(media_path)
+                return ext in ("mp4", "webm")
         except Exception:
             pass
         return False
 
-    def _extract_infohash_from_stream(self, stream: dict) -> str | None:
+    def extract_infohash_from_stream(self, stream: dict) -> str | None:
         link = self._extract_torrent_link(stream)
         if link is None:
             return None
@@ -247,16 +248,7 @@ class StreamRewriteService:
             return normalize_infohash(infohash)
         return None
 
-    def _parse_content_id(self, content_id: str | None) -> tuple[str | None, int | None, int | None]:
-        if not content_id:
-            return None, None, None
-        parts = content_id.split(":")
-        imdb_id = parts[0]
-        if not imdb_id.startswith("tt"):
-            return None, None, None
-        season = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-        episode = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
-        return imdb_id, season, episode
+    _extract_infohash_from_stream = extract_infohash_from_stream
 
     def _mark_healthy(self, stream: dict) -> None:
         name = stream.get("name")
@@ -286,6 +278,7 @@ class StreamRewriteService:
         # wrong file when the torrent's native order differs from TorrServer's.
         is_ready = False
         cache_index = None
+        matched_hash = normalized
         if normalized and content_id and hasattr(self.cache_manager, "get_ready_entry_by_content"):
             entry = self.cache_manager.get_ready_entry_by_content(normalized, content_id)
             if entry is not None and isinstance(getattr(entry, "cache_index", None), int):
@@ -300,6 +293,7 @@ class StreamRewriteService:
             )
             if cache_key is not None and self.cache_manager.is_ready(cache_key):
                 is_ready = True
+                matched_hash = cache_key.split(":", 1)[0]
                 if hasattr(self.cache_manager, "parse_cache_key"):
                     _, cache_index = self.cache_manager.parse_cache_key(cache_key)
 
@@ -316,13 +310,15 @@ class StreamRewriteService:
         updated_meta["cached"] = True
         if cache_index is not None:
             updated_meta["cache_index"] = cache_index
+        effective_hash = matched_hash or (infohash if infohash else None)
+        if effective_hash:
+            updated_meta["infohash"] = normalize_infohash(effective_hash)
         stream["_meta"] = updated_meta
 
         name = stream.get("name")
         if isinstance(name, str) and name.strip() and not name.startswith(self.CACHED_NAME_PREFIX):
             stream["name"] = f"{self.CACHED_NAME_PREFIX}{name}"
 
-        effective_hash = normalized or (infohash if infohash else None)
         effective_idx = cache_index if cache_index is not None else index
         is_web_ready = self._is_web_ready(effective_hash, effective_idx)
 

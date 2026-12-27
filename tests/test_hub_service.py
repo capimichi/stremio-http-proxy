@@ -158,7 +158,7 @@ def test_hub_service_library(db_manager, playback_history_repo):
     media_item_repo.upsert_media_item(media_id=media.id, season=1, episode=1, title="Pilot")
 
     mock_cache_manager = MagicMock()
-    mock_cache_manager.get_entries_for_content.return_value = []
+    mock_cache_manager.summarize_entries_by_media.return_value = {}
     service = HubService(
         playback_history_repository=playback_history_repo,
         cache_manager=mock_cache_manager,
@@ -259,6 +259,111 @@ def test_hub_service_get_tasks(playback_history_repo):
     assert tasks[0]["season"] == 1
     assert tasks[0]["episode"] == 2
     assert tasks[0]["remaining_seconds"] > 0
+
+
+def test_hub_service_get_tasks_resolves_title_for_series_content_id(db_manager, playback_history_repo):
+    from unittest.mock import patch
+    from stremio_http_proxy.repository.media_repository import MediaRepository
+
+    media_repo = MediaRepository(db_manager)
+    media_repo.upsert_media(imdb_id="tt123", media_type="series", title="Show Title")
+    service = HubService(
+        playback_history_repository=playback_history_repo,
+        cache_manager=MagicMock(),
+        next_episode_prefetch_service=MagicMock(),
+        media_repository=media_repo,
+    )
+    celery_tasks = [
+        {
+            "id": "celery-1",
+            "name": "fetch_media",
+            "arguments": {"content_type": "series", "content_id": "tt123:1:2"},
+            "status": "pending",
+            "scheduled_at": time.time(),
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+    ]
+
+    with patch.object(service, "_inspect_celery_tasks", return_value=celery_tasks):
+        tasks = service.get_tasks()
+
+    assert tasks[0]["media_title"] == "Show Title"
+    assert tasks[0]["season"] == 1
+    assert tasks[0]["episode"] == 2
+
+
+def test_hub_service_library_cached_only_paginates_after_filtering(db_manager, playback_history_repo):
+    from stremio_http_proxy.repository.media_repository import MediaRepository
+    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
+    from stremio_http_proxy.manager.cache_manager import CacheManager
+    from stremio_http_proxy.logger.logger_factory import LoggerFactory
+
+    from pathlib import Path as _Path
+
+    media_repo = MediaRepository(db_manager)
+    media_item_repo = MediaItemRepository(db_manager)
+    db_parent = _Path(db_manager.engine.url.database).parent
+    cache_manager = CacheManager(str(db_parent), db_manager, 7, 20, LoggerFactory(str(db_parent / "logs")))
+
+    cached_media = media_repo.upsert_media(imdb_id="tt001", media_type="movie", title="Cached Movie")
+    cached_item = media_item_repo.upsert_media_item(media_id=cached_media.id)
+    uncached_media = media_repo.upsert_media(imdb_id="tt002", media_type="movie", title="Uncached Movie")
+    media_item_repo.upsert_media_item(media_id=uncached_media.id)
+
+    entry = cache_manager.get_entry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0").model_copy(
+        update={
+            "status": CacheEntryStatusEnum.READY.value,
+            "media_item_id": cached_item.id,
+        }
+    )
+    cache_manager._write_entry("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0", entry)
+
+    service = HubService(
+        playback_history_repository=playback_history_repo,
+        cache_manager=cache_manager,
+        next_episode_prefetch_service=MagicMock(),
+        media_repository=media_repo,
+        media_item_repository=media_item_repo,
+    )
+
+    page = service.get_library(cached_only=True, limit=1, offset=0)
+
+    assert [item["id"] for item in page["items"]] == [cached_media.id]
+    assert page["total"] == 1
+    assert page["items"][0]["ready_streams_count"] == 1
+    assert page["items"][0]["cached_episodes_count"] == 1
+    assert page["items"][0]["total_episodes_count"] == 1
+
+
+def test_optimize_media_analyze_streams_ignores_attached_pic(tmp_path):
+    from stremio_http_proxy.enum.optimize_media_target_enum import OptimizeMediaTargetEnum
+    from stremio_http_proxy.task.optimize_media_task import OptimizeMediaTask
+
+    task = OptimizeMediaTask(MagicMock(), MagicMock(), optimize_media_target=OptimizeMediaTargetEnum.WEB_READY_MP4)
+    probe_data = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "pix_fmt": "yuvj420p",
+                "disposition": {"attached_pic": 1},
+            },
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "pix_fmt": "yuv420p",
+                "disposition": {"attached_pic": 0},
+            },
+            {"codec_type": "audio", "codec_name": "aac", "channels": 2},
+        ]
+    }
+
+    fully_ready, video_ready, audio_ready = task._analyze_streams(probe_data, "mp4")
+
+    assert video_ready is True
+    assert audio_ready is True
+    assert fully_ready is True
 
 
 @pytest.mark.asyncio

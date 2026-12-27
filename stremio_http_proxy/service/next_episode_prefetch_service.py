@@ -22,7 +22,6 @@ class NextEpisodePrefetchService:
         download_queue_service: DownloadQueueService,
         cache_manager: CacheManager | None = None,
         enabled: bool = True,
-        stream_limit: int = 3,
         target_completed_per_episode: int = 1,
         delay_seconds: int = 120,
         file_resolver_service: FileResolverService | None = None,
@@ -33,7 +32,6 @@ class NextEpisodePrefetchService:
         self.download_queue_service = download_queue_service
         self.cache_manager = cache_manager
         self.enabled = enabled
-        self.stream_limit = stream_limit
         self.target_completed_per_episode = target_completed_per_episode
         self.delay_seconds = delay_seconds
         self.file_resolver_service = file_resolver_service
@@ -68,13 +66,6 @@ class NextEpisodePrefetchService:
             return True
         except Exception:
             pass
-        if self.cache_manager and hasattr(self.cache_manager, "schedule_prefetch_job"):
-            return self.cache_manager.schedule_prefetch_job(
-                content_type=content_type,
-                content_id=content_id,
-                category=category,
-                delay_seconds=delay_seconds,
-            )
         return False
 
     async def enqueue_next_episode(
@@ -90,7 +81,7 @@ class NextEpisodePrefetchService:
             return False
 
         for next_content_id in next_candidates:
-            if self.cache_manager and hasattr(self.cache_manager, "count_active_or_ready_for_content"):
+            if self.cache_manager is not None:
                 active_or_ready = self.cache_manager.count_active_or_ready_for_content(next_content_id)
                 if active_or_ready >= self.target_completed_per_episode:
                     return True
@@ -137,7 +128,7 @@ class NextEpisodePrefetchService:
         category: str | None,
         stream_payload: dict | None,
     ) -> bool:
-        if self.cache_manager and hasattr(self.cache_manager, "count_active_or_ready_for_content"):
+        if self.cache_manager is not None:
             active_or_ready = self.cache_manager.count_active_or_ready_for_content(content_id)
             if active_or_ready >= self.target_completed_per_episode:
                 return False
@@ -173,7 +164,7 @@ class NextEpisodePrefetchService:
                     continue
                 resolved_index = resolved.file_id
 
-            if self.cache_manager and hasattr(self.cache_manager, "build_cache_key") and hasattr(self.cache_manager, "is_candidate_attempted"):
+            if self.cache_manager is not None:
                 cache_key = self.cache_manager.build_cache_key(link, resolved_index)
                 if cache_key and self.cache_manager.is_candidate_attempted(cache_key):
                     continue

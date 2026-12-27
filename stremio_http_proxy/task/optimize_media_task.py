@@ -88,8 +88,7 @@ class OptimizeMediaTask(AbstractTask):
         return await self._run_locked(cache_key, entry)
 
     async def _run_locked(self, cache_key: str, entry: Any) -> bool:
-        infohash, index = self.cache_manager.parse_cache_key(cache_key)
-        media_path = self.cache_manager._media_path(infohash, index)
+        media_path = self.cache_manager.get_media_path(cache_key)
         if not media_path.exists():
             self.logger.warning("Media file %s does not exist on disk", media_path)
             return True
@@ -243,7 +242,11 @@ class OptimizeMediaTask(AbstractTask):
             return False, False, False
 
         streams = probe_data.get("streams", [])
-        video_streams = [s for s in streams if s.get("codec_type") == "video"]
+        video_streams = [
+            s
+            for s in streams
+            if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
+        ]
         audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
 
         is_video_web_ready = False

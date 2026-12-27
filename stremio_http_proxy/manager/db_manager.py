@@ -1,3 +1,4 @@
+import logging
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -5,7 +6,7 @@ from typing import Iterator
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from stremio_http_proxy.entity.base import Base
@@ -14,6 +15,8 @@ from stremio_http_proxy.entity.cache_entry import CacheEntry  # noqa: F401
 from stremio_http_proxy.entity.media import Media  # noqa: F401
 from stremio_http_proxy.entity.media_item import MediaItem  # noqa: F401
 from stremio_http_proxy.entity.playback_history import PlaybackHistory  # noqa: F401
+
+logger = logging.getLogger(__name__)
 
 
 class DbManager:
@@ -67,7 +70,12 @@ class DbManager:
             try:
                 self.run_migrations()
             except Exception:
-                # Fallback to create_all for in-memory / non-alembic test setups
+                if inspect(self.engine).get_table_names():
+                    raise
+                logger.warning(
+                    "Alembic migration failed on empty database, falling back to create_all",
+                    exc_info=True,
+                )
                 Base.metadata.create_all(self.engine)
         else:
             Base.metadata.create_all(self.engine)

@@ -207,12 +207,6 @@ class HubService:
                             "progress_percent": entry.progress_percent,
                             "cache_key": cache_key,
                         }
-                    elif not current:
-                        status_map[ep_num] = {
-                            "status": status_val,
-                            "progress_percent": entry.progress_percent,
-                            "cache_key": cache_key,
-                        }
                 except ValueError:
                     pass
         return status_map
@@ -333,43 +327,31 @@ class HubService:
         if not self.media_repository:
             return {"items": [], "total": 0}
 
-        all_media = self.media_repository.list_media(media_type=media_type, limit=limit, offset=offset)
-        total_count = self.media_repository.count_media(media_type=media_type)
+        summary = self.cache_manager.summarize_entries_by_media()
+        media_ids_filter = None
+        if cached_only:
+            media_ids_filter = {
+                media_id
+                for media_id, stats in summary.items()
+                if stats["ready"] > 0 or stats["downloading"] > 0
+            }
+
+        all_media = self.media_repository.list_media(
+            media_type=media_type,
+            limit=limit,
+            offset=offset,
+            media_ids=media_ids_filter,
+        )
+        total_count = self.media_repository.count_media(media_type=media_type, media_ids=media_ids_filter)
+        item_counts = self.media_item_repository.count_items_by_media() if self.media_item_repository else {}
         items = []
 
         for m in all_media:
-            media_items = self.media_item_repository.get_items_for_media(m.id) if self.media_item_repository else []
-            cached_episodes = 0
-            ready_streams = 0
-            downloading_streams = 0
-
-            for mi in media_items:
-                entries = self.cache_manager.get_entries_for_content(mi.id)
-                has_ready = False
-                for _, e in entries:
-                    if e.status == CacheEntryStatusEnum.READY:
-                        ready_streams += 1
-                        has_ready = True
-                    elif e.status in (CacheEntryStatusEnum.DOWNLOADING, CacheEntryStatusEnum.PROCESSING, CacheEntryStatusEnum.OPTIMIZING):
-                        downloading_streams += 1
-                if has_ready:
-                    cached_episodes += 1
-
-            # If movie or media_items was empty, also check directly by m.id
-            if not media_items:
-                entries = self.cache_manager.get_entries_for_content(m.id)
-                for _, e in entries:
-                    if e.status == CacheEntryStatusEnum.READY:
-                        ready_streams += 1
-                        cached_episodes = 1
-                    elif e.status in (CacheEntryStatusEnum.DOWNLOADING, CacheEntryStatusEnum.PROCESSING, CacheEntryStatusEnum.OPTIMIZING):
-                        downloading_streams += 1
-
+            stats = summary.get(m.id, {"ready": 0, "downloading": 0, "cached_episodes": 0})
+            ready_streams = stats["ready"]
+            downloading_streams = stats["downloading"]
             is_cached = ready_streams > 0
             is_downloading = downloading_streams > 0
-
-            if cached_only and not is_cached and not is_downloading:
-                continue
 
             # Stremio direct url
             stremio_url = f"stremio://detail/{m.type}/{m.imdb_id or m.id}"
@@ -385,8 +367,8 @@ class HubService:
                 "overview": m.overview,
                 "last_accessed_at": m.last_accessed_at,
                 "last_accessed_str": time.strftime("%d/%m/%Y %H:%M", time.localtime(m.last_accessed_at)),
-                "cached_episodes_count": cached_episodes,
-                "total_episodes_count": len(media_items),
+                "cached_episodes_count": stats["cached_episodes"],
+                "total_episodes_count": item_counts.get(m.id, 0),
                 "ready_streams_count": ready_streams,
                 "downloading_streams_count": downloading_streams,
                 "is_cached": is_cached,
@@ -396,7 +378,7 @@ class HubService:
 
         return {
             "items": items,
-            "total": len(items) if cached_only else total_count,
+            "total": total_count,
         }
 
     def delete_media(self, media_id: int | str) -> dict[str, Any]:
@@ -533,7 +515,7 @@ class HubService:
 
             if content_id:
                 parts = content_id.split(":")
-                media_id = parts[0]
+                imdb_id = parts[0]
                 if len(parts) >= 3:
                     try:
                         season = int(parts[1])
@@ -542,7 +524,7 @@ class HubService:
                         pass
                 if self.media_repository and not media_title:
                     try:
-                        media = self.media_repository.get_media(media_id)
+                        media = self.media_repository.get_by_imdb_id(imdb_id)
                         if media:
                             media_title = media.title
                     except Exception:

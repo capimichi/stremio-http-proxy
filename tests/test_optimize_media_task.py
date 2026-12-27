@@ -22,7 +22,7 @@ class FakeCacheManager:
     def parse_cache_key(self, cache_key: str):
         return ("abc123hash", 1)
 
-    def _media_path(self, infohash: str, index: int) -> Path:
+    def get_media_path(self, cache_key: str) -> Path:
         return self.media_path
 
     def mark_ready(self, cache_key: str, size_bytes: int):

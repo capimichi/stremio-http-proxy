@@ -258,6 +258,22 @@ async def test_health_check_skipped_when_disabled():
     assert rewritten["streams"][0]["name"] == "Stream A"
 
 
+def test_http_cached_stream_gets_infohash_meta_for_injection_dedup():
+    import asyncio
+
+    url = "https://cdn.example/movie.mp4"
+    manager = FakeDetailedCacheManager()
+    cache_key = manager.build_cache_key(url, 0)
+    manager.ready_cache_keys.add(cache_key)
+    service = StreamRewriteService("http://localhost:8691", manager, cache_enabled=True)
+
+    rewritten = asyncio.run(service.rewrite({"streams": [{"name": "Direct", "url": url}]}, category="movie"))
+
+    meta = rewritten["streams"][0]["_meta"]
+    assert meta["cached"] is True
+    assert meta["infohash"] == cache_key.split(":", 1)[0]
+
+
 def test_extract_download_candidates_filters_non_video_streams():
     service = StreamRewriteService("http://localhost:8691", FakeCacheManager())
     payload = {
@@ -619,7 +635,7 @@ async def test_upstream_stream_marked_cached_sets_not_web_ready_false_when_targe
     # Simulate MKV file on disk
     mkv_file = tmp_path / "video.media"
     mkv_file.write_bytes(b"\x1a\x45\xdf\xa3\x93\x42\x82\x88matroska")
-    cache_manager._media_path.return_value = mkv_file
+    cache_manager.get_media_path.return_value = mkv_file
 
     service = StreamRewriteService(
         public_base_url="http://localhost:8691",
@@ -654,7 +670,7 @@ async def test_synthetic_cached_stream_sets_not_web_ready_false_for_compatible_t
 
     mkv_file = tmp_path / "video.media"
     mkv_file.write_bytes(b"\x1a\x45\xdf\xa3\x93\x42\x82\x88matroska")
-    cache_manager._media_path.return_value = mkv_file
+    cache_manager.get_media_path.return_value = mkv_file
 
     ready_entry = MagicMock()
     ready_entry.infohash = torrent_hash
@@ -786,3 +802,141 @@ async def test_stream_rewrite_drops_unplayable_donation_cards():
     rewritten = await service.rewrite(payload, category="movie", content_id="tt1067106")
 
     assert [s.get("name") for s in rewritten["streams"]] == ["HLS", "YouTube", "Torrent"]
+
+
+class FakeDetailedCacheManager:
+    def __init__(self, ready_cache_keys=None, ready_entries=None, media_paths=None):
+        self.ready_cache_keys = ready_cache_keys or set()
+        self.ready_entries = ready_entries or []
+        self.media_paths = media_paths or {}
+
+    def build_cache_key(self, link: str, index: int | None = None) -> str | None:
+        from stremio_http_proxy.helper.hash_helper import extract_infohash, hash_url, normalize_infohash
+
+        infohash = extract_infohash(link)
+        if infohash:
+            return f"{normalize_infohash(infohash)}:{index or 0}"
+        if link.startswith(("http://", "https://")):
+            return f"{hash_url(link)}:{index or 0}"
+        return None
+
+    def parse_cache_key(self, cache_key: str) -> tuple[str, int]:
+        infohash, index = cache_key.split(":", 1)
+        return infohash, int(index)
+
+    def is_ready(self, cache_key: str) -> bool:
+        return cache_key in self.ready_cache_keys
+
+    def get_ready_entry_by_content(self, infohash: str, content_id: str | None):
+        return None
+
+    def is_content_ready(self, infohash: str, content_id: str | None) -> bool:
+        return False
+
+    def get_ready_entries_by_content(self, content_id):
+        return self.ready_entries
+
+    def get_media_path(self, cache_key: str):
+        return self.media_paths.get(cache_key)
+
+
+def test_is_web_ready_ignores_file_on_disk_when_entry_not_ready(tmp_path):
+    url = "https://cdn.example/video.mp4"
+    cache_key = f"hashurl:1"
+    media_file = tmp_path / "1.media"
+    media_file.write_bytes(b"data")
+    manager = FakeDetailedCacheManager(ready_cache_keys=set(), media_paths={cache_key: media_file})
+    service = StreamRewriteService(
+        "http://localhost:8691",
+        manager,
+        optimize_media_target=OptimizeMediaTargetEnum.COMPATIBLE,
+    )
+
+    assert service._is_web_ready("hashurl", 1) is False
+
+
+def test_is_web_ready_trusts_ready_state_for_compatible(tmp_path):
+    media_file = tmp_path / "1.media"
+    media_file.write_bytes(b"data")
+    manager = FakeDetailedCacheManager(ready_cache_keys={"hashurl:1"}, media_paths={"hashurl:1": media_file})
+    service = StreamRewriteService(
+        "http://localhost:8691",
+        manager,
+        optimize_media_target=OptimizeMediaTargetEnum.COMPATIBLE,
+    )
+
+    assert service._is_web_ready("hashurl", 1) is True
+
+
+@pytest.mark.asyncio
+async def test_http_cached_stream_is_not_duplicated_by_synthetic_injection():
+    from stremio_http_proxy.model.cache_entry import CacheEntry as CacheEntryModel
+    from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
+
+    url = "https://cdn.example/movie.mp4"
+    manager = FakeDetailedCacheManager()
+    cache_key = manager.build_cache_key(url, 0)
+    manager.ready_cache_keys.add(cache_key)
+    infohash_part, index_part = manager.parse_cache_key(cache_key)
+    manager.ready_entries = [
+        CacheEntryModel(
+            cache_key=cache_key,
+            infohash=infohash_part,
+            cache_index=index_part,
+            status=CacheEntryStatusEnum.READY.value,
+            title="Movie.mp4",
+            source_link=url,
+            file_path="/tmp/movie.mp4",
+            tmp_path="/tmp/movie.part",
+            size_bytes=10 * 1024 * 1024,
+        )
+    ]
+    service = StreamRewriteService("http://localhost:8691", manager, cache_enabled=True)
+    payload = {"streams": [{"name": "Direct", "title": "Movie.mp4", "url": url}]}
+
+    rewritten = await service.rewrite(payload, category="movie", content_id="tt0133093")
+    streams = rewritten["streams"]
+
+    assert len(streams) == 1
+    assert streams[0]["_meta"]["cached"] is True
+    assert streams[0]["_meta"]["infohash"] == infohash_part
+
+
+@pytest.mark.asyncio
+async def test_two_distinct_cached_http_streams_do_not_collapse():
+    url_a = "https://cdn.example/a.mp4"
+    url_b = "https://cdn.example/b.mp4"
+    manager = FakeDetailedCacheManager()
+    for url in (url_a, url_b):
+        manager.ready_cache_keys.add(manager.build_cache_key(url, 0))
+    service = StreamRewriteService("http://localhost:8691", manager, cache_enabled=True)
+    payload = {
+        "streams": [
+            {"name": "A", "url": url_a},
+            {"name": "B", "url": url_b},
+        ]
+    }
+
+    rewritten = await service.rewrite(payload, category="movie", content_id="tt0133093")
+    streams = rewritten["streams"]
+
+    assert len(streams) == 2
+    assert all(s["_meta"]["cached"] is True for s in streams)
+    hashes = {s["_meta"]["infohash"] for s in streams}
+    assert len(hashes) == 2
+
+
+@pytest.mark.asyncio
+async def test_downloading_entry_is_not_reported_as_web_ready_even_if_file_exists(tmp_path):
+    torrent_hash = "f" * 40
+    cache_key = f"{torrent_hash}:1"
+    media_file = tmp_path / "1.media"
+    media_file.write_bytes(b"partial")
+    manager = FakeDetailedCacheManager(ready_cache_keys=set(), media_paths={cache_key: media_file})
+    service = StreamRewriteService(
+        "http://localhost:8691",
+        manager,
+        optimize_media_target=OptimizeMediaTargetEnum.COMPATIBLE,
+    )
+
+    assert service._is_web_ready(torrent_hash, 1) is False

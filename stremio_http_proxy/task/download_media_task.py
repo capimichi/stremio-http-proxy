@@ -35,12 +35,10 @@ class DownloadMediaTask(AbstractTask):
         cache_manager: CacheManager,
         logger_factory: LoggerFactory,
         connect_timeout_seconds: int = 20,
-        no_progress_timeout_seconds: int = 30,
         min_progress_bytes: int = 524288,
         min_progress_window_seconds: int = 60,
         max_total_seconds: int = 7200,
         progress_log_interval_seconds: int = 5,
-        prefetch_min_progress_bytes: int = 1048576,
         next_episode_prefetch_service: Any = None,
         redis_cache_manager: RedisCacheManager | None = None,
     ):
@@ -50,12 +48,10 @@ class DownloadMediaTask(AbstractTask):
         self.progress_logger = logger_factory.get_logger("stremio_http_proxy.download_progress", "download_progress.log")
         self.worker_id = socket.gethostname()
         self.connect_timeout_seconds = connect_timeout_seconds
-        self.no_progress_timeout_seconds = no_progress_timeout_seconds
         self.min_progress_bytes = min_progress_bytes
         self.min_progress_window_seconds = min_progress_window_seconds
         self.max_total_seconds = max_total_seconds
         self.progress_log_interval_seconds = progress_log_interval_seconds
-        self.prefetch_min_progress_bytes = prefetch_min_progress_bytes
         self.next_episode_prefetch_service = next_episode_prefetch_service
         self.redis_cache_manager = redis_cache_manager
 
@@ -72,7 +68,7 @@ class DownloadMediaTask(AbstractTask):
             return True
 
         entry = self.cache_manager.get_entry(cache_key)
-        if not entry or not entry.source_link:
+        if not entry.source_link:
             self.logger.warning("Cache entry %s has no source_link", cache_key)
             return False
 

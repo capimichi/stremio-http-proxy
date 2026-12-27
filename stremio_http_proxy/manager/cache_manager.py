@@ -4,6 +4,7 @@ from pathlib import Path
 
 from injector import inject
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.entity.cache_entry import CacheEntry as CacheEntryRecord
@@ -16,6 +17,25 @@ from stremio_http_proxy.manager.db_manager import DbManager
 from stremio_http_proxy.model.cache_entry import CacheEntry as CacheEntryModel
 from stremio_http_proxy.model.download_job import DownloadJob
 
+OPTIMIZE_LEASE_EXPIRED_ERROR = "Ottimizzazione scaduta: nessun completamento entro il lease"
+DOWNLOADS_IN_PROGRESS_STATUSES = (
+    CacheEntryStatusEnum.DOWNLOADING,
+    CacheEntryStatusEnum.PROCESSING,
+    CacheEntryStatusEnum.OPTIMIZING,
+)
+ACTIVE_CACHE_STATUSES = (
+    CacheEntryStatusEnum.READY,
+    *DOWNLOADS_IN_PROGRESS_STATUSES,
+)
+
+
+def is_foreign_key_violation(exc: IntegrityError) -> bool:
+    orig = exc.orig
+    args = getattr(orig, "args", ())
+    if args and args[0] == 1452:
+        return True
+    return "foreign key" in str(orig).lower()
+
 
 class CacheManager:
     @inject
@@ -27,6 +47,7 @@ class CacheManager:
         max_size_gb: int,
         logger_factory: LoggerFactory,
         failed_cooldown_seconds: float = 43200.0,
+        optimizing_lease_seconds: int = 7500,
     ):
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -35,6 +56,7 @@ class CacheManager:
         self.max_size_bytes = max_size_gb * 1024 * 1024 * 1024
         self.logger = logger_factory.get_logger("stremio_http_proxy.cache", "cache.log")
         self.failed_cooldown_seconds = failed_cooldown_seconds
+        self.optimizing_lease_seconds = optimizing_lease_seconds
 
     def build_cache_key(self, link: str, index: int | None = None, content_id: str | None = None) -> str | None:
         infohash = extract_infohash(link)
@@ -126,7 +148,7 @@ class CacheManager:
                 "last_progress_at": now,
                 "claimed_at": None,
                 "claimed_by": None,
-                "processing_expires_at": None,
+                "processing_expires_at": now + self.optimizing_lease_seconds,
                 "last_error": None,
             }
         )
@@ -509,9 +531,43 @@ class CacheManager:
         self._write_entry(cache_key, updated)
 
     def prune(self) -> None:
+        self._expire_stuck_optimizing()
         self._prune_by_age()
         self._prune_by_size()
         self._prune_failed_entries()
+
+    def _expire_stuck_optimizing(self) -> None:
+        now = time.time()
+        with self.db_manager.session() as session:
+            records = session.scalars(
+                select(CacheEntryRecord).where(CacheEntryRecord.status == CacheEntryStatusEnum.OPTIMIZING)
+            ).all()
+            expired_keys: list[str] = []
+            for record in records:
+                expires_at = record.processing_expires_at
+                if expires_at is None:
+                    started_at = record.last_progress_at or record.created_at or 0.0
+                    expires_at = started_at + self.optimizing_lease_seconds
+                if expires_at <= now:
+                    record.status = CacheEntryStatusEnum.FAILED
+                    record.processing_expires_at = None
+                    record.last_accessed_at = now
+                    record.last_error = OPTIMIZE_LEASE_EXPIRED_ERROR
+                    expired_keys.append(record.cache_key)
+        for cache_key in expired_keys:
+            self.logger.warning("Cache entry %s failed: %s", cache_key, OPTIMIZE_LEASE_EXPIRED_ERROR)
+            self._remove_optimize_temp_files(cache_key)
+
+    def _remove_optimize_temp_files(self, cache_key: str) -> None:
+        try:
+            infohash, index = self.parse_cache_key(cache_key)
+            entry_dir = self._entry_dir(infohash)
+        except ValueError:
+            return
+        if not entry_dir.is_dir():
+            return
+        for temp_path in entry_dir.glob(f"{index}.opt.*"):
+            temp_path.unlink(missing_ok=True)
 
     def _prune_failed_entries(self, max_failed_age_hours: float = 24.0) -> None:
         cutoff = time.time() - (max_failed_age_hours * 3600)
@@ -592,29 +648,30 @@ class CacheManager:
     def _write_entry(self, cache_key: str, entry: CacheEntryModel) -> None:
         infohash, index = self.parse_cache_key(cache_key)
         try:
-            with self.db_manager.session() as session:
-                record = session.get(CacheEntryRecord, cache_key)
-                if record is None:
-                    record = CacheEntryRecord(cache_key=cache_key, infohash=infohash, cache_index=index)
-                    session.add(record)
-                self._update_record(record, entry)
-        except Exception as e:
-            if entry.media_item_id is not None:
-                self.logger.warning(
-                    "Failed to save cache entry %s with media_item_id %s, retrying without media_item_id: %s",
-                    cache_key,
-                    entry.media_item_id,
-                    e,
-                )
-                with self.db_manager.session() as session:
-                    record = session.get(CacheEntryRecord, cache_key)
-                    if record is None:
-                        record = CacheEntryRecord(cache_key=cache_key, infohash=infohash, cache_index=index)
-                        session.add(record)
-                    entry_without_item = entry.model_copy(update={"media_item_id": None})
-                    self._update_record(record, entry_without_item)
-            else:
+            self._save_entry(cache_key, infohash, index, entry)
+        except IntegrityError as e:
+            if entry.media_item_id is None or not is_foreign_key_violation(e):
                 raise
+            self.logger.warning(
+                "Failed to save cache entry %s with media_item_id %s, retrying without media_item_id: %s",
+                cache_key,
+                entry.media_item_id,
+                e,
+            )
+            self._save_entry(
+                cache_key,
+                infohash,
+                index,
+                entry.model_copy(update={"media_item_id": None}),
+            )
+
+    def _save_entry(self, cache_key: str, infohash: str, index: int, entry: CacheEntryModel) -> None:
+        with self.db_manager.session() as session:
+            record = session.get(CacheEntryRecord, cache_key)
+            if record is None:
+                record = CacheEntryRecord(cache_key=cache_key, infohash=infohash, cache_index=index)
+                session.add(record)
+            self._update_record(record, entry)
 
     def _entry_dir(self, infohash: str) -> Path:
         base_dir = self.base_dir.resolve()
@@ -622,6 +679,10 @@ class CacheManager:
         if candidate == base_dir or not candidate.is_relative_to(base_dir):
             raise ValueError(f"Invalid cache infohash: {infohash!r}")
         return candidate
+
+    def get_media_path(self, cache_key: str) -> Path:
+        infohash, index = self.parse_cache_key(cache_key)
+        return self._media_path(infohash, index)
 
     def _media_path(self, infohash: str, index: int) -> Path:
         return self._entry_dir(infohash) / f"{index}.media"
@@ -718,6 +779,32 @@ class CacheManager:
                 session.delete(record)
         self._purge_entry_files(infohash, index)
         self.logger.info("Deleted cache entry %s (%s)", cache_key, reason)
+
+    def summarize_entries_by_media(self) -> dict[int, dict[str, int]]:
+        summary: dict[int, dict[str, int]] = {}
+        with self.db_manager.session() as session:
+            status_rows = session.execute(
+                select(MediaItem.media_id, CacheEntryRecord.status, func.count(CacheEntryRecord.cache_key))
+                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
+                .where(CacheEntryRecord.status.in_(ACTIVE_CACHE_STATUSES))
+                .group_by(MediaItem.media_id, CacheEntryRecord.status)
+            ).all()
+            cached_episode_rows = session.execute(
+                select(MediaItem.media_id, func.count(func.distinct(CacheEntryRecord.media_item_id)))
+                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
+                .where(CacheEntryRecord.status == CacheEntryStatusEnum.READY)
+                .group_by(MediaItem.media_id)
+            ).all()
+        for media_id, status, count in status_rows:
+            stats = summary.setdefault(media_id, {"ready": 0, "downloading": 0, "cached_episodes": 0})
+            if status == CacheEntryStatusEnum.READY:
+                stats["ready"] += int(count or 0)
+            else:
+                stats["downloading"] += int(count or 0)
+        for media_id, count in cached_episode_rows:
+            stats = summary.setdefault(media_id, {"ready": 0, "downloading": 0, "cached_episodes": 0})
+            stats["cached_episodes"] = int(count or 0)
+        return summary
 
     def _resolve_content_id(self, media_item_id: int | None) -> str | None:
         if not media_item_id:

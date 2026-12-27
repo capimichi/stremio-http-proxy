@@ -1,6 +1,6 @@
 import time
 from injector import inject
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from stremio_http_proxy.entity.media import Media
 from stremio_http_proxy.entity.media_item import MediaItem
@@ -65,6 +65,13 @@ class MediaItemRepository:
                 .order_by(MediaItem.season, MediaItem.episode)
             )
             return list(session.scalars(query))
+
+    def count_items_by_media(self) -> dict[int, int]:
+        with self.db_manager.session() as session:
+            rows = session.execute(
+                select(MediaItem.media_id, func.count(MediaItem.id)).group_by(MediaItem.media_id)
+            ).all()
+        return {media_id: int(count) for media_id, count in rows}
 
     def upsert_media_item(
         self,

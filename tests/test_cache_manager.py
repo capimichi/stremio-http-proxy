@@ -403,3 +403,122 @@ def test_prune_removes_old_failed_entries(tmp_path):
 
     # Old failed entry should be pruned
     assert manager.get_entry(old_failed_key).status == CacheEntryStatusEnum.MISSING
+
+
+def test_mark_optimizing_sets_lease_expiry(tmp_path):
+    import time
+    manager = build_manager(tmp_path)
+    key = "6666666666666666666666666666666666666666:0"
+
+    before = time.time()
+    entry = manager.mark_optimizing(key, 1024)
+
+    assert entry.status == CacheEntryStatusEnum.OPTIMIZING
+    assert entry.processing_expires_at is not None
+    assert entry.processing_expires_at > before + manager.optimizing_lease_seconds - 5
+
+
+def test_prune_fails_expired_optimizing_and_removes_opt_temp_files(tmp_path):
+    import time
+    manager = build_manager(tmp_path)
+    infohash = "7777777777777777777777777777777777777777"
+    key = f"{infohash}:0"
+    entry_dir = tmp_path / infohash
+    entry_dir.mkdir(parents=True)
+    media_file = entry_dir / "0.media"
+    media_file.write_bytes(b"media")
+    leftover_mp4 = entry_dir / "0.opt.mp4"
+    leftover_mkv = entry_dir / "0.opt.mkv"
+    unrelated_opt = entry_dir / "1.opt.mp4"
+    for path in (leftover_mp4, leftover_mkv, unrelated_opt):
+        path.write_bytes(b"partial")
+
+    manager.mark_optimizing(key, 5)
+    expired = manager.get_entry(key).model_copy(update={"processing_expires_at": time.time() - 1})
+    manager._write_entry(key, expired)
+
+    manager.prune()
+
+    entry = manager.get_entry(key)
+    assert entry.status == CacheEntryStatusEnum.FAILED
+    assert entry.processing_expires_at is None
+    assert entry.last_error
+    assert not leftover_mp4.exists()
+    assert not leftover_mkv.exists()
+    assert unrelated_opt.exists()
+
+
+def test_prune_keeps_active_optimizing_entry(tmp_path):
+    manager = build_manager(tmp_path)
+    key = "8888888888888888888888888888888888888888:0"
+
+    manager.mark_optimizing(key, 1024)
+    manager.prune()
+
+    assert manager.get_entry(key).status == CacheEntryStatusEnum.OPTIMIZING
+
+
+def test_write_entry_retries_only_on_foreign_key_violation(tmp_path, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    manager = build_manager(tmp_path)
+    from stremio_http_proxy.repository.media_repository import MediaRepository
+    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
+
+    media_repo = MediaRepository(manager.db_manager)
+    item_repo = MediaItemRepository(manager.db_manager)
+    media = media_repo.upsert_media(imdb_id="tt777", media_type="movie", title="Movie")
+    item = item_repo.upsert_media_item(media_id=media.id)
+    key = "9999999999999999999999999999999999999999:0"
+
+    original_save = manager._save_entry
+    calls = []
+
+    def flaky_save(cache_key, infohash, index, entry):
+        calls.append(entry.media_item_id)
+        if entry.media_item_id is not None:
+            raise IntegrityError("INSERT", {}, Exception("FOREIGN KEY constraint failed"))
+        return original_save(cache_key, infohash, index, entry)
+
+    monkeypatch.setattr(manager, "_save_entry", flaky_save)
+    entry = manager.get_entry(key).model_copy(update={"status": CacheEntryStatusEnum.QUEUED, "media_item_id": item.id})
+    manager._write_entry(key, entry)
+
+    assert calls == [item.id, None]
+    assert manager.get_entry(key).media_item_id is None
+
+    calls.clear()
+
+    def other_error(cache_key, infohash, index, entry):
+        calls.append(entry.media_item_id)
+        raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+
+    monkeypatch.setattr(manager, "_save_entry", other_error)
+    with pytest.raises(IntegrityError):
+        manager._write_entry(key, entry)
+    assert calls == [item.id]
+
+
+def test_summarize_entries_by_media(tmp_path):
+    manager = build_manager(tmp_path)
+    from stremio_http_proxy.repository.media_repository import MediaRepository
+    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
+
+    media_repo = MediaRepository(manager.db_manager)
+    item_repo = MediaItemRepository(manager.db_manager)
+    media = media_repo.upsert_media(imdb_id="tt123", media_type="series", title="Show")
+    ep1 = item_repo.upsert_media_item(media_id=media.id, season=1, episode=1)
+    ep2 = item_repo.upsert_media_item(media_id=media.id, season=1, episode=2)
+
+    def write(key, status, media_item_id):
+        entry = manager.get_entry(key).model_copy(update={"status": status, "media_item_id": media_item_id})
+        manager._write_entry(key, entry)
+
+    write("1" * 40 + ":0", CacheEntryStatusEnum.READY, ep1.id)
+    write("2" * 40 + ":0", CacheEntryStatusEnum.READY, ep1.id)
+    write("3" * 40 + ":0", CacheEntryStatusEnum.OPTIMIZING, ep2.id)
+    write("4" * 40 + ":0", CacheEntryStatusEnum.FAILED, ep2.id)
+
+    summary = manager.summarize_entries_by_media()
+
+    assert summary[media.id] == {"ready": 2, "downloading": 1, "cached_episodes": 1}

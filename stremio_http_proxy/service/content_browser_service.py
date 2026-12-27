@@ -161,7 +161,7 @@ class ContentBrowserService:
         for s in stream_payload.get("streams", []):
             if not isinstance(s, dict):
                 continue
-            infohash = self.stream_rewrite_service._extract_infohash_from_stream(s)
+            infohash = self.stream_rewrite_service.extract_infohash_from_stream(s)
             file_idx = s.get("fileIdx") if s.get("fileIdx") is not None else s.get("fileIndex")
             url = s.get("url")
 

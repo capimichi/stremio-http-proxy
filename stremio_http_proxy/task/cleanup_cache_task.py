@@ -25,8 +25,6 @@ class CleanupCacheTask(AbstractPeriodicTask):
         logger.info("Starting CleanupCacheTask")
         try:
             self.cache_manager.prune()
-            if hasattr(self.cache_manager, "enforce_cache_limits"):
-                self.cache_manager.enforce_cache_limits()
             logger.info("CleanupCacheTask completed successfully")
             return True
         except Exception as exc:
