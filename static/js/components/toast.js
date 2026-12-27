@@ -28,7 +28,8 @@ export function showToast(message, type = "info") {
       ? '<i class="fa-solid fa-triangle-exclamation text-rose-400"></i>'
       : '<i class="fa-solid fa-circle-info text-indigo-400"></i>';
 
-  toast.innerHTML = `${icon}<span>${message}</span>`;
+  toast.innerHTML = `${icon}<span></span>`;
+  toast.querySelector("span").textContent = message;
   container.appendChild(toast);
 
   // Animate in

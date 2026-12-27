@@ -199,9 +199,9 @@
 
 {% block scripts %}
 <script>
-const mediaId = {{ media_id }};
-const mediaType = '{{ media_type }}';
-const imdbId = '{{ imdb_id }}';
+const mediaId = {{ media_id | tojson }};
+const mediaType = {{ media_type | tojson }};
+const imdbId = {{ imdb_id | tojson }};
 const seasonsList = {{ seasons | tojson }};
 const episodesBySeason = {{ episodes_by_season | tojson }};
 
@@ -275,8 +275,8 @@ function renderEpisodes(episodes, seasonCacheMap, seasonNum) {
     const epNum = ep.episode;
     const epTitle = escapeHtml(ep.title || `Episodio ${epNum}`);
     const epOverview = escapeHtml(ep.overview || 'Nessuna descrizione disponibile per questo episodio.');
-    const epThumb = ep.thumbnail || PLACEHOLDER_EPISODE;
-    const airDate = ep.release_date ? `<span class="text-[10px] text-slate-500 font-mono">• ${ep.release_date}</span>` : '';
+    const epThumb = escapeHtml(ep.thumbnail || PLACEHOLDER_EPISODE);
+    const airDate = ep.release_date ? `<span class="text-[10px] text-slate-500 font-mono">• ${escapeHtml(ep.release_date)}</span>` : '';
 
     const cacheInfo = seasonCacheMap ? seasonCacheMap[epNum] : null;
     let cacheBadgeHtml = '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700/60">Non in cache</span>';

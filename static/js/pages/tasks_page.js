@@ -1,5 +1,6 @@
 import { taskStatusBadgeHtml } from "../components/status_badge.js";
 import { HubClient } from "../clients/hub_client.js";
+import { escapeHtml } from "../utils/dom.js";
 import { timeAgo } from "../utils/formatters.js";
 
 let currentStatusFilter = "";
@@ -63,6 +64,8 @@ function renderTasks(tasks) {
     .map((t) => {
       let mediaHtml = `<span class="text-slate-500 font-mono text-[11px]">-</span>`;
       if (t.media_title) {
+        const safeMediaTitle = escapeHtml(t.media_title);
+        const safeContentId = escapeHtml(t.content_id || "");
         let epBadge = "";
         if (t.season != null && t.episode != null) {
           epBadge = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${t.season}E${t.episode}</span>`;
@@ -70,15 +73,17 @@ function renderTasks(tasks) {
         mediaHtml = `
           <div class="flex flex-col gap-0.5 max-w-xs">
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="font-semibold text-white text-xs truncate" title="${t.media_title}">${t.media_title}</span>
+              <span class="font-semibold text-white text-xs truncate" title="${safeMediaTitle}">${safeMediaTitle}</span>
               ${epBadge}
             </div>
-            ${t.content_id ? `<span class="text-[10px] text-slate-400 font-mono truncate" title="${t.content_id}">${t.content_id}</span>` : ""}
+            ${t.content_id ? `<span class="text-[10px] text-slate-400 font-mono truncate" title="${safeContentId}">${safeContentId}</span>` : ""}
           </div>`;
       } else if (t.content_id) {
-        mediaHtml = `<span class="font-mono text-[11px] text-slate-300 truncate max-w-xs block" title="${t.content_id}">${t.content_id}</span>`;
+        const safeContentId = escapeHtml(t.content_id);
+        mediaHtml = `<span class="font-mono text-[11px] text-slate-300 truncate max-w-xs block" title="${safeContentId}">${safeContentId}</span>`;
       } else if (t.arguments && Object.keys(t.arguments).length > 0) {
-        mediaHtml = `<span class="font-mono text-[10px] text-slate-400 truncate max-w-xs block" title="${JSON.stringify(t.arguments)}">${JSON.stringify(t.arguments)}</span>`;
+        const safeArgs = escapeHtml(JSON.stringify(t.arguments));
+        mediaHtml = `<span class="font-mono text-[10px] text-slate-400 truncate max-w-xs block" title="${safeArgs}">${safeArgs}</span>`;
       }
 
       let timeHtml = "";
@@ -107,10 +112,11 @@ function renderTasks(tasks) {
 
       let detailsHtml = "";
       if (t.last_error) {
+        const safeError = escapeHtml(t.last_error);
         detailsHtml = `
           <div class="flex flex-col items-end gap-0.5">
-            <span class="text-rose-400 text-[10px] font-medium max-w-xs truncate" title="${t.last_error}">
-              <i class="fa-solid fa-circle-exclamation mr-1"></i>${t.last_error}
+            <span class="text-rose-400 text-[10px] font-medium max-w-xs truncate" title="${safeError}">
+              <i class="fa-solid fa-circle-exclamation mr-1"></i>${safeError}
             </span>
             <span class="text-slate-500 text-[10px]">Tentativo ${t.attempt}/${t.max_attempts}</span>
           </div>`;
@@ -121,7 +127,7 @@ function renderTasks(tasks) {
       }
 
       const workerHtml = t.claimed_by
-        ? `<span class="font-mono text-[11px] text-slate-300 flex items-center gap-1"><i class="fa-solid fa-microchip text-[10px] text-indigo-400"></i> ${t.claimed_by}</span>`
+        ? `<span class="font-mono text-[11px] text-slate-300 flex items-center gap-1"><i class="fa-solid fa-microchip text-[10px] text-indigo-400"></i> ${escapeHtml(t.claimed_by)}</span>`
         : `<span class="text-slate-500 font-mono text-[11px]">-</span>`;
 
       return `<tr class="hover:bg-slate-800/40 transition-colors">
@@ -131,8 +137,8 @@ function renderTasks(tasks) {
               <i class="fa-solid ${t.name === "fetch_next_episode" ? "fa-forward-step" : t.name === "optimize_media" ? "fa-wand-magic-sparkles" : t.name === "enrich_media_metadata" ? "fa-tags" : "fa-gear"}"></i>
             </span>
             <div class="flex flex-col">
-              <span class="font-bold text-white text-xs">${t.display_name || t.name}</span>
-              <span class="text-[10px] text-slate-400 font-mono">#${t.id} • ${t.name}</span>
+              <span class="font-bold text-white text-xs">${escapeHtml(t.display_name || t.name)}</span>
+              <span class="text-[10px] text-slate-400 font-mono">#${escapeHtml(t.id)} • ${escapeHtml(t.name)}</span>
             </div>
           </div>
         </td>

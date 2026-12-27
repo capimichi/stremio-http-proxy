@@ -165,8 +165,8 @@ def test_dashboard_routes_require_auth_when_enabled():
     downloads_response = client.get("/downloads")
     token_service = CacheTokenService("secret", 259200)
     expires = token_service.build_expires_at()
-    token = token_service.build_token("abc", 1, expires)
-    cache_response = client.get(f"/cache/abc/1?expires={expires}&token={token}")
+    token = token_service.build_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1, expires)
+    cache_response = client.get(f"/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1?expires={expires}&token={token}")
 
     assert dashboard_response.status_code == 401
     assert dashboard_response.headers["www-authenticate"] == "Basic"
@@ -184,11 +184,11 @@ def test_dashboard_routes_accept_valid_auth():
     client = TestClient(app)
     token_service = CacheTokenService("secret", 259200)
     expires = token_service.build_expires_at()
-    token = token_service.build_token("abc", 1, expires)
+    token = token_service.build_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1, expires)
 
     dashboard_response = client.get("/", auth=("admin", "secret"))
     downloads_response = client.get("/downloads", auth=("admin", "secret"))
-    cache_response = client.get(f"/cache/abc/1?expires={expires}&token={token}")
+    cache_response = client.get(f"/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1?expires={expires}&token={token}")
 
     assert dashboard_response.status_code == 200
     assert downloads_response.status_code == 200
@@ -201,7 +201,7 @@ def test_cache_route_rejects_invalid_token():
     app.include_router(CacheController(FakeCacheService(), CacheTokenService("secret", 259200), FakeDashboardService(), BasicAuthService()).router)
     client = TestClient(app)
 
-    response = client.get("/cache/abc/1?expires=1700000000&token=wrong")
+    response = client.get("/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1?expires=1700000000&token=wrong")
 
     assert response.status_code == 403
 

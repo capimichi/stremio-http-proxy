@@ -1,3 +1,13 @@
+function escapeHtml(value) {
+  if (value === null || value === undefined) return "";
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
 const pageLimit = 20;
 let currentPage = 1;
 let searchTerm = "";
@@ -60,7 +70,7 @@ function statusBadgeHtml(status) {
       </span>`;
     default:
       return `<span class="inline-flex items-center gap-1 rounded-md bg-slate-800 border border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-400">
-        ${status}
+        ${escapeHtml(status)}
       </span>`;
   }
 }
@@ -82,27 +92,32 @@ function renderTable(payload) {
 
   tbody.innerHTML = items.map((d) => {
     const rawTitle = d.title || d.cache_key;
+    const safeRawTitle = escapeHtml(rawTitle);
+    const safeCacheKey = escapeHtml(d.cache_key);
+    const infohash = d.infohash || "";
+    const safeInfohash = escapeHtml(infohash);
     const size = d.status === "ready"
       ? formatBytes(d.downloaded_bytes)
       : (d.expected_bytes ? `${formatBytes(d.downloaded_bytes)} / ${formatBytes(d.expected_bytes)}` : formatBytes(d.downloaded_bytes));
-    const shortHash = d.infohash.length > 14 ? d.infohash.slice(0, 14) + "…" : d.infohash;
+    const shortHash = infohash.length > 14 ? infohash.slice(0, 14) + "…" : infohash;
     const pct = Math.max(0, Math.min(d.progress_percent ?? 0, 100));
 
     let titleHtml = "";
     if (d.media_title) {
+      const safeMediaTitle = escapeHtml(d.media_title);
       let epBadge = "";
       if (d.season != null && d.episode != null) {
         epBadge = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${d.season}E${d.episode}</span>`;
       }
-      const browseLink = d.media_id ? `<a href="/dashboard/browser/media/${d.media_id}" class="hover:text-indigo-300 transition-colors">${d.media_title}</a>` : d.media_title;
+      const browseLink = d.media_id ? `<a href="/dashboard/browser/media/${encodeURIComponent(d.media_id)}" class="hover:text-indigo-300 transition-colors">${safeMediaTitle}</a>` : safeMediaTitle;
       titleHtml = `
         <div class="flex flex-col min-w-0 max-w-xs sm:max-w-sm">
           <div class="flex items-center gap-1.5 flex-wrap">
-            <span class="font-semibold text-white text-xs truncate" title="${d.media_title}">${browseLink}</span>
+            <span class="font-semibold text-white text-xs truncate" title="${safeMediaTitle}">${browseLink}</span>
             ${epBadge}
           </div>
-          ${d.episode_title ? `<span class="text-[11px] text-slate-300 truncate" title="${d.episode_title}">${d.episode_title}</span>` : ""}
-          <span class="text-[10px] text-slate-500 font-mono truncate" title="${rawTitle}">${rawTitle}</span>
+          ${d.episode_title ? `<span class="text-[11px] text-slate-300 truncate" title="${escapeHtml(d.episode_title)}">${escapeHtml(d.episode_title)}</span>` : ""}
+          <span class="text-[10px] text-slate-500 font-mono truncate" title="${safeRawTitle}">${safeRawTitle}</span>
         </div>
       `;
     } else if (d.season != null && d.episode != null) {
@@ -110,12 +125,12 @@ function renderTable(payload) {
         <div class="flex flex-col min-w-0 max-w-xs sm:max-w-sm">
           <div class="flex items-center gap-1.5 flex-wrap">
             <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${d.season}E${d.episode}</span>
-            <span class="font-semibold text-white text-xs truncate" title="${rawTitle}">${rawTitle}</span>
+            <span class="font-semibold text-white text-xs truncate" title="${safeRawTitle}">${safeRawTitle}</span>
           </div>
         </div>
       `;
     } else {
-      titleHtml = `<span class="text-xs font-semibold text-slate-200 max-w-xs sm:max-w-sm truncate block" title="${rawTitle}">${rawTitle}</span>`;
+      titleHtml = `<span class="text-xs font-semibold text-slate-200 max-w-xs sm:max-w-sm truncate block" title="${safeRawTitle}">${safeRawTitle}</span>`;
     }
 
     return `<tr class="hover:bg-slate-800/40 transition-colors">
@@ -133,11 +148,11 @@ function renderTable(payload) {
         </div>
       </td>
       <td class="px-5 py-3 text-slate-500 whitespace-nowrap font-mono text-[11px]">${formatTime(d.created_at)}</td>
-      <td class="px-5 py-3 text-slate-500 font-mono text-[11px] whitespace-nowrap" title="${d.infohash}">${shortHash}</td>
+      <td class="px-5 py-3 text-slate-500 font-mono text-[11px] whitespace-nowrap" title="${safeInfohash}">${escapeHtml(shortHash)}</td>
       <td class="px-5 py-3 text-right whitespace-nowrap">
         <div class="flex items-center justify-end gap-1.5">
           <a
-            href="/dashboard/cache-entry/${d.infohash}/${d.index}"
+            href="/dashboard/cache-entry/${encodeURIComponent(infohash)}/${encodeURIComponent(String(d.index ?? 0))}"
             class="inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white p-1.5 transition-colors"
             title="Dettagli elemento"
           >
@@ -145,7 +160,7 @@ function renderTable(payload) {
           </a>
           <button
             class="retry-stream-btn inline-flex items-center justify-center rounded-lg border border-sky-900/40 bg-sky-950/20 hover:bg-sky-900/40 text-sky-400 hover:text-sky-300 p-1.5 transition-colors disabled:opacity-30 disabled:pointer-events-none"
-            data-key="${d.cache_key}"
+            data-key="${safeCacheKey}"
             title="Rimetti in coda / Riprova download"
             ${["queued", "downloading", "processing", "optimizing"].includes(d.status) ? "disabled" : ""}
           >
@@ -153,7 +168,7 @@ function renderTable(payload) {
           </button>
           <button
             class="delete-stream-btn inline-flex items-center justify-center rounded-lg border border-rose-900/40 bg-rose-950/20 hover:bg-rose-900/40 text-rose-400 hover:text-rose-300 p-1.5 transition-colors disabled:opacity-30 disabled:pointer-events-none"
-            data-key="${d.cache_key}"
+            data-key="${safeCacheKey}"
             title="Elimina file dalla cache"
             ${d.status === "deleted" ? "disabled" : ""}
           >

@@ -168,7 +168,8 @@ N/A
           {% if entry.status != 'deleted' %}
           <button
             type="button"
-            onclick="deleteCurrentStream('{{ infohash }}:{{ index }}')"
+            data-cache-key="{{ infohash }}:{{ index }}"
+            onclick="deleteCurrentStream(this.dataset.cacheKey)"
             class="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-rose-900/50 bg-rose-950/30 hover:bg-rose-900/40 px-4 py-2 text-xs font-semibold text-rose-400 transition-colors"
           >
             <i class="fa-solid fa-trash text-xs"></i>

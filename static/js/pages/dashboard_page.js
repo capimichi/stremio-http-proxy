@@ -1,7 +1,7 @@
 import { MediaCard } from "../components/media_card.js";
 import { statusBadgeHtml, taskStatusBadgeHtml } from "../components/status_badge.js";
 import { HubService } from "../services/hub_service.js";
-import { PLACEHOLDER_POSTER } from "../utils/dom.js";
+import { PLACEHOLDER_POSTER, escapeHtml } from "../utils/dom.js";
 import { formatBytes, formatProgress, formatSpeed, timeAgo } from "../utils/formatters.js";
 
 const hubService = new HubService();
@@ -78,6 +78,9 @@ function renderActiveDownloadsTable(items, isActive) {
   tbody.innerHTML = items
     .map((d) => {
       const rawTitle = d.title || d.cache_key;
+      const safeRawTitle = escapeHtml(rawTitle);
+      const safeInfohash = encodeURIComponent(d.infohash || "");
+      const safeIndex = encodeURIComponent(String(d.index ?? 0));
       const size =
         d.status === "ready"
           ? formatBytes(d.downloaded_bytes)
@@ -89,6 +92,7 @@ function renderActiveDownloadsTable(items, isActive) {
 
       let titleHtml = "";
       if (d.media_title) {
+        const safeMediaTitle = escapeHtml(d.media_title);
         let epBadge = "";
         if (d.season != null && d.episode != null) {
           epBadge = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${d.season}E${d.episode}</span>`;
@@ -96,11 +100,11 @@ function renderActiveDownloadsTable(items, isActive) {
         titleHtml = `
           <div class="flex flex-col min-w-0 max-w-xs">
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="font-semibold text-white text-xs truncate" title="${d.media_title}">${d.media_title}</span>
+              <span class="font-semibold text-white text-xs truncate" title="${safeMediaTitle}">${safeMediaTitle}</span>
               ${epBadge}
             </div>
-            ${d.episode_title ? `<span class="text-[11px] text-slate-300 truncate" title="${d.episode_title}">${d.episode_title}</span>` : ""}
-            <span class="text-[10px] text-slate-500 font-mono truncate" title="${rawTitle}">${rawTitle}</span>
+            ${d.episode_title ? `<span class="text-[11px] text-slate-300 truncate" title="${escapeHtml(d.episode_title)}">${escapeHtml(d.episode_title)}</span>` : ""}
+            <span class="text-[10px] text-slate-500 font-mono truncate" title="${safeRawTitle}">${safeRawTitle}</span>
           </div>
         `;
       } else if (d.season != null && d.episode != null) {
@@ -108,12 +112,12 @@ function renderActiveDownloadsTable(items, isActive) {
           <div class="flex flex-col min-w-0 max-w-xs">
             <div class="flex items-center gap-1.5 flex-wrap">
               <span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${d.season}E${d.episode}</span>
-              <span class="font-semibold text-white text-xs truncate" title="${rawTitle}">${rawTitle}</span>
+              <span class="font-semibold text-white text-xs truncate" title="${safeRawTitle}">${safeRawTitle}</span>
             </div>
           </div>
         `;
       } else {
-        titleHtml = `<span class="text-sm font-medium text-slate-200 max-w-xs truncate block" title="${rawTitle}">${rawTitle}</span>`;
+        titleHtml = `<span class="text-sm font-medium text-slate-200 max-w-xs truncate block" title="${safeRawTitle}">${safeRawTitle}</span>`;
       }
 
       return `<tr class="hover:bg-slate-800/40 transition-colors">
@@ -135,7 +139,7 @@ function renderActiveDownloadsTable(items, isActive) {
         </td>
         <td class="px-5 py-3 text-right whitespace-nowrap">
           <a
-            href="/dashboard/cache-entry/${d.infohash}/${d.index}"
+            href="/dashboard/cache-entry/${safeInfohash}/${safeIndex}"
             class="inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white p-1.5 transition-colors"
             title="Dettagli elemento"
           >
@@ -328,17 +332,19 @@ function renderTasksTable(tasks) {
     .map((t) => {
       let mediaHtml = "-";
       if (t.media_title) {
+        const safeMediaTitle = escapeHtml(t.media_title);
         let epBadge = "";
         if (t.season != null && t.episode != null) {
           epBadge = `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 shrink-0">S${t.season}E${t.episode}</span>`;
         }
         mediaHtml = `
           <div class="flex items-center gap-1.5 flex-wrap">
-            <span class="font-semibold text-white text-xs truncate max-w-[200px]" title="${t.media_title}">${t.media_title}</span>
+            <span class="font-semibold text-white text-xs truncate max-w-[200px]" title="${safeMediaTitle}">${safeMediaTitle}</span>
             ${epBadge}
           </div>`;
       } else if (t.content_id) {
-        mediaHtml = `<span class="font-mono text-[11px] text-slate-300 truncate max-w-[200px] block" title="${t.content_id}">${t.content_id}</span>`;
+        const safeContentId = escapeHtml(t.content_id);
+        mediaHtml = `<span class="font-mono text-[11px] text-slate-300 truncate max-w-[200px] block" title="${safeContentId}">${safeContentId}</span>`;
       }
 
       let timeHtml = "";
@@ -367,7 +373,8 @@ function renderTasksTable(tasks) {
 
       let detailsHtml = "";
       if (t.last_error) {
-        detailsHtml = `<span class="text-rose-400 text-[10px] max-w-xs truncate block" title="${t.last_error}"><i class="fa-solid fa-circle-exclamation mr-1"></i>${t.last_error}</span>`;
+        const safeError = escapeHtml(t.last_error);
+        detailsHtml = `<span class="text-rose-400 text-[10px] max-w-xs truncate block" title="${safeError}"><i class="fa-solid fa-circle-exclamation mr-1"></i>${safeError}</span>`;
       } else if (t.status === "pending" || t.status === "processing") {
         detailsHtml = `<span class="text-slate-500 text-[10px]">Tentativo ${t.attempt + (t.status === "processing" ? 0 : 1)}/${t.max_attempts}</span>`;
       } else {
@@ -381,8 +388,8 @@ function renderTasksTable(tasks) {
               <i class="fa-solid ${t.name === "fetch_next_episode" ? "fa-forward-step" : t.name === "optimize_media" ? "fa-wand-magic-sparkles" : "fa-gear"}"></i>
             </span>
             <div class="flex flex-col">
-              <span class="font-semibold text-white text-xs">${t.display_name || t.name}</span>
-              <span class="text-[10px] text-slate-500 font-mono">#${t.id} • ${t.name}</span>
+              <span class="font-semibold text-white text-xs">${escapeHtml(t.display_name || t.name)}</span>
+              <span class="text-[10px] text-slate-500 font-mono">#${escapeHtml(t.id)} • ${escapeHtml(t.name)}</span>
             </div>
           </div>
         </td>

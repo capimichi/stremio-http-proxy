@@ -1,3 +1,4 @@
+from pathlib import Path
 from urllib.parse import urlencode
 
 from injector import inject
@@ -65,5 +66,10 @@ class CacheService:
         if entry.status != CacheEntryStatusEnum.READY:
             return None
 
+        base_dir = Path(self.cache_manager.base_dir).resolve()
+        candidate = Path(entry.file_path).resolve()
+        if not candidate.is_relative_to(base_dir):
+            return None
+
         self.cache_manager.touch(cache_key)
-        return entry.file_path
+        return str(candidate)

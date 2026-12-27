@@ -195,9 +195,9 @@ def test_get_torrent_status_posts_read_only_action_get():
 
     client = TorrServerClient("http://localhost:8090", 20, transport=httpx.MockTransport(handler))
 
-    result = asyncio.run(client.get_torrent_status("magnet:?xt=urn:btih:abc", timeout=2))
+    result = asyncio.run(client.get_torrent_status("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", timeout=2))
 
-    assert captured["payload"] == {"action": "get", "hash": "abc"}
+    assert captured["payload"] == {"action": "get", "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
     assert result["file_stats"] == [{"id": 1, "path": "Show.S01E01.mkv"}]
 
 

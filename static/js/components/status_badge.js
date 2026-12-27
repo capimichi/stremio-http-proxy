@@ -2,6 +2,8 @@
  * Status and Cache Badges
  */
 
+import { escapeHtml } from "../utils/dom.js";
+
 export function statusBadgeHtml(status) {
   switch (status) {
     case "ready":
@@ -52,7 +54,7 @@ export function taskStatusBadgeHtml(status) {
       </span>`;
     default:
       return `<span class="inline-flex items-center gap-1 rounded-md bg-slate-800 border border-slate-700 px-2 py-0.5 text-[11px] font-medium text-slate-400">
-        ${status || "-"}
+        ${escapeHtml(status || "-")}
       </span>`;
   }
 }

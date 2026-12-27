@@ -42,7 +42,8 @@
           src="{{ item.thumbnail }}"
           alt="{{ item.title or media.title }}"
           class="w-full h-full object-cover relative z-10"
-          onerror="this.src='{{ media.poster or '' }}'"
+          data-fallback-src="{{ media.poster or '' }}"
+          onerror="this.onerror=null;this.src=this.dataset.fallbackSrc"
         >
         {% elif media.poster %}
         <img
@@ -198,9 +199,9 @@
 
 {% block scripts %}
 <script>
-const mediaId = {{ media_id }};
-const mediaType = '{{ media_type }}';
-const imdbId = '{{ imdb_id }}';
+const mediaId = {{ media_id | tojson }};
+const mediaType = {{ media_type | tojson }};
+const imdbId = {{ imdb_id | tojson }};
 const season = {% if season is not none %}{{ season }}{% else %}null{% endif %};
 const episode = {% if episode is not none %}{{ episode }}{% else %}null{% endif %};
 
@@ -283,9 +284,13 @@ function renderStreams(streams) {
   streams.forEach((s, idx) => {
     const isCached = Boolean(s.meta && s.meta.cached);
     const infohash = s.infohash || '';
+    const safeInfohash = escapeHtml(infohash);
     const shortHash = infohash.length > 12 ? infohash.slice(0, 12) + '…' : (infohash || '-');
     const seeders = s.meta?.seeders !== undefined && s.meta?.seeders !== null ? s.meta.seeders : '-';
+    const safeSeeders = escapeHtml(seeders);
     const playUrl = s.url || '#';
+    const safePlayUrl = escapeHtml(playUrl);
+    const safeFileIdx = s.file_idx !== undefined && s.file_idx !== null ? escapeHtml(s.file_idx) : '';
 
     // Format release title / description
     let cleanDesc = (s.description || s.title || '-').trim();
@@ -307,7 +312,7 @@ function renderStreams(streams) {
               ${escapeHtml(s.name || 'Sorgente')}
             </div>
             ${s.file_idx !== undefined && s.file_idx !== null ? `
-              <span class="text-[10px] text-slate-500 font-mono">File Index: #${s.file_idx}</span>
+              <span class="text-[10px] text-slate-500 font-mono">File Index: #${safeFileIdx}</span>
             ` : ''}
           </div>
         </div>
@@ -329,7 +334,7 @@ function renderStreams(streams) {
       <td class="px-5 py-3.5 whitespace-nowrap">
         <span class="inline-flex items-center gap-1 font-mono text-xs font-semibold ${seeders !== '-' && Number(seeders) > 0 ? 'text-emerald-400' : 'text-slate-500'}">
           <i class="fa-solid fa-users text-[10px] opacity-70"></i>
-          ${seeders}
+          ${safeSeeders}
         </span>
       </td>
 
@@ -351,11 +356,11 @@ function renderStreams(streams) {
         ${infohash ? `
           <button
             type="button"
-            onclick="navigator.clipboard.writeText('${infohash}'); showToast('Infohash copiato negli appunti!');"
-            class="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 hover:text-indigo-400 transition-colors"
-            title="Clicca per copiare: ${infohash}"
+            data-copy-infohash="${safeInfohash}"
+            class="copy-infohash-btn inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 hover:text-indigo-400 transition-colors"
+            title="Clicca per copiare: ${safeInfohash}"
           >
-            <span>${shortHash}</span>
+            <span>${escapeHtml(shortHash)}</span>
             <i class="fa-regular fa-copy text-[10px] opacity-60"></i>
           </button>
         ` : '<span class="text-slate-600">-</span>'}
@@ -367,7 +372,7 @@ function renderStreams(streams) {
           
           <!-- Tasto Play -->
           <a
-            href="${playUrl}"
+            href="${safePlayUrl}"
             target="_blank"
             class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm shadow-indigo-600/30 transition-all hover:scale-[1.02] active:scale-[0.98]"
             title="Avvia Riproduzione"
@@ -394,6 +399,13 @@ function renderStreams(streams) {
     `;
 
     streamsTbody.appendChild(tr);
+  });
+
+  streamsTbody.querySelectorAll('.copy-infohash-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      navigator.clipboard.writeText(btn.dataset.copyInfohash || '');
+      showToast('Infohash copiato negli appunti!');
+    });
   });
 }
 

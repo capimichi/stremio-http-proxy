@@ -64,7 +64,7 @@ def build_service(
 def resolve(tmp_path, responses, **target_kwargs):
     service = build_service(tmp_path, responses)
     target = build_file_target(**target_kwargs)
-    return asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    return asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
 
 def test_resolve_matches_series_episode(tmp_path):
@@ -156,7 +156,7 @@ def test_resolve_returns_none_on_timeout(tmp_path):
         content_type="series",
     )
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is None
 
@@ -221,7 +221,7 @@ def test_resolve_polls_until_metadata_is_available(tmp_path):
         content_type="series",
     )
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is not None
     assert resolved.file_id == 3
@@ -233,7 +233,7 @@ def test_resolve_uses_existing_torrent_status_without_add(tmp_path):
     service = build_service(tmp_path, [], statuses=[{"file_stats": files}])
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is not None and resolved.file_id == 3
     assert service.torrserver_client.calls == 0
@@ -247,7 +247,7 @@ def test_resolve_waits_for_concurrent_add_without_adding(tmp_path):
     )
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is not None and resolved.file_id == 3
     assert service.torrserver_client.calls == 0
@@ -262,11 +262,11 @@ def test_resolve_adds_once_when_lock_is_acquired(tmp_path):
     )
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is not None and resolved.file_id == 3
     assert service.torrserver_client.calls == 1
-    assert redis.deleted == ["torrserver:add:abc"]
+    assert redis.deleted == ["torrserver:add:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
 
 
 def test_resolve_returns_none_when_waiter_times_out(tmp_path):
@@ -274,7 +274,7 @@ def test_resolve_returns_none_when_waiter_times_out(tmp_path):
     service = build_service(tmp_path, [], statuses=[None] * 20, redis_cache_manager=redis)
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is None
     assert service.torrserver_client.calls == 0
@@ -288,7 +288,7 @@ def test_resolve_uses_cached_resolution_without_touching_torrserver(tmp_path):
     )
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    first = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    first = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     class ExplodingClient:
         async def get_torrent_status(self, link, timeout=None):
@@ -298,7 +298,7 @@ def test_resolve_uses_cached_resolution_without_touching_torrserver(tmp_path):
             raise AssertionError("add must not be called on cache hit")
 
     service.torrserver_client = ExplodingClient()
-    second = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    second = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert second == first
 
@@ -309,7 +309,7 @@ def test_resolve_does_not_cache_unresolved_result(tmp_path):
     service.MAX_ATTEMPTS = 1
     target = build_file_target(content_id="tt3749900:1:3", content_type="series")
 
-    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:abc", target))
+    resolved = asyncio.run(service.resolve("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", target))
 
     assert resolved is None
     assert redis.values == {}

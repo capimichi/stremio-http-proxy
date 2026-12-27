@@ -29,7 +29,7 @@ async def test_cache_controller_serve_avi_file(tmp_path):
 
     token_service = CacheTokenService("test-secret", 3600)
     expires = token_service.build_expires_at()
-    token = token_service.build_token("hash123", 0, expires)
+    token = token_service.build_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires)
 
     controller = CacheController(
         cache_service=FakeCacheService(file_path=str(video_file)),
@@ -38,7 +38,7 @@ async def test_cache_controller_serve_avi_file(tmp_path):
         basic_auth_service=FakeBasicAuthService(),
     )
 
-    response = await controller.serve("hash123", 0, expires=expires, token=token)
+    response = await controller.serve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires=expires, token=token)
 
     assert isinstance(response, FileResponse)
     assert response.media_type == "video/x-msvideo"
@@ -57,7 +57,7 @@ async def test_cache_controller_serve_invalid_token(tmp_path):
     )
 
     with pytest.raises(HTTPException) as exc_info:
-        await controller.serve("hash123", 0, expires=12345, token="invalid_token")
+        await controller.serve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires=12345, token="invalid_token")
 
     assert exc_info.value.status_code == 403
 
@@ -66,7 +66,7 @@ async def test_cache_controller_serve_invalid_token(tmp_path):
 async def test_cache_controller_serve_not_found():
     token_service = CacheTokenService("test-secret", 3600)
     expires = token_service.build_expires_at()
-    token = token_service.build_token("hash123", 0, expires)
+    token = token_service.build_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires)
 
     controller = CacheController(
         cache_service=FakeCacheService(file_path=None),
@@ -76,7 +76,7 @@ async def test_cache_controller_serve_not_found():
     )
 
     with pytest.raises(HTTPException) as exc_info:
-        await controller.serve("hash123", 0, expires=expires, token=token)
+        await controller.serve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires=expires, token=token)
 
     assert exc_info.value.status_code == 404
 
@@ -90,7 +90,7 @@ def test_cache_controller_head_and_get_methods(tmp_path):
 
     token_service = CacheTokenService("test-secret", 3600)
     expires = token_service.build_expires_at()
-    token = token_service.build_token("hash123", 0, expires)
+    token = token_service.build_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires)
 
     controller = CacheController(
         cache_service=FakeCacheService(file_path=str(video_file)),
@@ -104,14 +104,14 @@ def test_cache_controller_head_and_get_methods(tmp_path):
     client = TestClient(app)
 
     # HEAD request should succeed (200 OK) and have correct headers, no body
-    head_resp = client.head(f"/cache/hash123/0?expires={expires}&token={token}")
+    head_resp = client.head(f"/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0?expires={expires}&token={token}")
     assert head_resp.status_code == 200
     assert head_resp.headers["content-type"] == "video/x-msvideo"
     assert "content-length" in head_resp.headers
     assert head_resp.content == b""
 
     # GET request should succeed (200 OK)
-    get_resp = client.get(f"/cache/hash123/0?expires={expires}&token={token}")
+    get_resp = client.get(f"/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0?expires={expires}&token={token}")
     assert get_resp.status_code == 200
     assert len(get_resp.content) == len(b"RIFF\x24\x00\x00\x00AVI LIST" + b"\x00" * 100)
 

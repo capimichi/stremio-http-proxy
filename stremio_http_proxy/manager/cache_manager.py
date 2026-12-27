@@ -534,7 +534,7 @@ class CacheManager:
         tmp_path = self._tmp_path(infohash, index)
         if tmp_path.exists():
             tmp_path.unlink()
-        chunks_dir = self.base_dir / infohash / f"chunks_{index}"
+        chunks_dir = self._entry_dir(infohash) / f"chunks_{index}"
         if chunks_dir.exists():
             shutil.rmtree(chunks_dir, ignore_errors=True)
 
@@ -616,14 +616,21 @@ class CacheManager:
             else:
                 raise
 
+    def _entry_dir(self, infohash: str) -> Path:
+        base_dir = self.base_dir.resolve()
+        candidate = (base_dir / infohash).resolve()
+        if candidate == base_dir or not candidate.is_relative_to(base_dir):
+            raise ValueError(f"Invalid cache infohash: {infohash!r}")
+        return candidate
+
     def _media_path(self, infohash: str, index: int) -> Path:
-        return self.base_dir / infohash / f"{index}.media"
+        return self._entry_dir(infohash) / f"{index}.media"
 
     def _tmp_path(self, infohash: str, index: int) -> Path:
-        return self.base_dir / infohash / f"{index}.part"
+        return self._entry_dir(infohash) / f"{index}.part"
 
     def _tmp_dir(self, infohash: str, index: int) -> Path:
-        return self.base_dir / infohash / f"tmp_{index}"
+        return self._entry_dir(infohash) / f"tmp_{index}"
 
     def _prune_by_age(self) -> None:
         if self.max_age_days <= 0:
@@ -669,10 +676,10 @@ class CacheManager:
         tmp_dir = self._tmp_dir(infohash, index)
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
-        chunks_dir = self.base_dir / infohash / f"chunks_{index}"
+        chunks_dir = self._entry_dir(infohash) / f"chunks_{index}"
         if chunks_dir.exists():
             shutil.rmtree(chunks_dir, ignore_errors=True)
-        parent = self.base_dir / infohash
+        parent = self._entry_dir(infohash)
         if parent.exists() and not any(parent.iterdir()):
             parent.rmdir()
 

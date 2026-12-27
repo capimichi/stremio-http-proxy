@@ -1,3 +1,5 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from injector import inject
@@ -31,6 +33,8 @@ class CacheController:
     async def serve(self, infohash: str, index: int, expires: int = Query(), token: str = Query()) -> FileResponse:
         if not self.cache_token_service.is_valid(infohash, index, expires, token):
             raise HTTPException(status_code=403, detail="Invalid cache token")
+        if not re.fullmatch(r"[0-9a-f]{40}", infohash):
+            raise HTTPException(status_code=404, detail="Cached file not found")
 
         file_path = self.cache_service.get_cached_file_path(infohash, index)
         if file_path is None:

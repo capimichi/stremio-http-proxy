@@ -23,7 +23,7 @@ class MediaAssetManager:
         parsed = urlparse(url)
         path = parsed.path
         ext = os.path.splitext(path)[1].lower()
-        if ext in [".jpg", ".jpeg", ".png", ".webp", ".svg"]:
+        if ext in [".jpg", ".jpeg", ".png", ".webp"]:
             return ext
         return ".jpg"
 
