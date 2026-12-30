@@ -39,9 +39,21 @@ class QbittorrentClient:
     def configured(self) -> bool:
         return bool(self.base_url and self.username)
 
+    def _sid_cookie_name(self) -> str:
+        # qBittorrent names the session cookie SID, or QBT_SID_<port> since 5.x
+        # (e.g. QBT_SID_8080 on port 8080).
+        try:
+            port = httpx.URL(self.base_url).port
+        except Exception:
+            port = None
+        return f"QBT_SID_{port}" if port else "SID"
+
+    def _extract_sid(self, cookies) -> str | None:
+        return cookies.get("SID") or cookies.get(self._sid_cookie_name())
+
     @asynccontextmanager
     async def _session(self):
-        cookies = {"SID": self._sid} if self._sid else None
+        cookies = {self._sid_cookie_name(): self._sid} if self._sid else None
         client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={"Referer": f"{self.base_url}/"},
@@ -59,7 +71,7 @@ class QbittorrentClient:
             "/api/v2/auth/login",
             data={"username": self.username, "password": self.password},
         )
-        sid = response.cookies.get("SID")
+        sid = self._extract_sid(response.cookies)
         # qBittorrent 4.x/5.0-5.2 answer 200 "Ok."; 5.3+ answers 204 No Content
         # without a body. The SID cookie is the reliable success signal.
         body_ok = response.status_code == 204 or (
@@ -91,7 +103,7 @@ class QbittorrentClient:
                 if time.time() < self._login_blocked_until:
                     raise QbittorrentError("qBittorrent login in backoff")
                 await self._login(client)
-                client.cookies.set("SID", self._sid)
+                client.cookies.set(self._sid_cookie_name(), self._sid)
                 response = await client.request(method, path, **kwargs)
                 if response.status_code == 403:
                     self._sid = None

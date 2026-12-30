@@ -28,6 +28,38 @@ def test_login_accepts_204_no_content_with_sid_cookie():
     assert seen == ["login"]
 
 
+def test_login_accepts_qbt_sid_port_cookie_and_sends_it_back():
+    sent = []
+
+    def handler(request):
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(204, headers={"set-cookie": "QBT_SID_8080=xyz789; path=/; HttpOnly"})
+        sent.append(request.headers.get("cookie", ""))
+        return httpx.Response(200, json=[])
+
+    assert asyncio.run(_client(handler).get_torrents()) == []
+    assert sent == ["QBT_SID_8080=xyz789"]
+
+
+def test_403_relogin_updates_qbt_sid_port_cookie():
+    state = {"logins": 0, "info": 0}
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/api/v2/auth/login":
+            state["logins"] += 1
+            return httpx.Response(204, headers={"set-cookie": f"QBT_SID_8080=abc{state['logins']}; path=/"})
+        state["info"] += 1
+        seen.append(request.headers.get("cookie", ""))
+        if state["info"] == 1:
+            return httpx.Response(403)
+        return httpx.Response(200, json=[])
+
+    assert asyncio.run(_client(handler).get_torrents()) == []
+    assert state["logins"] == 2
+    assert "QBT_SID_8080=abc2" in seen[-1]
+
+
 def test_login_rejects_200_without_ok_body_or_sid():
     def handler(request):
         if request.url.path == "/api/v2/auth/login":
