@@ -60,7 +60,12 @@ class QbittorrentClient:
             data={"username": self.username, "password": self.password},
         )
         sid = response.cookies.get("SID")
-        if response.status_code != 200 or response.text.strip() != "Ok." or not sid:
+        # qBittorrent 4.x/5.0-5.2 answer 200 "Ok."; 5.3+ answers 204 No Content
+        # without a body. The SID cookie is the reliable success signal.
+        body_ok = response.status_code == 204 or (
+            response.status_code == 200 and response.text.strip() == "Ok."
+        )
+        if not body_ok or not sid:
             self._login_blocked_until = time.time() + LOGIN_BACKOFF_SECONDS
             self._sid = None
             raise QbittorrentError("login qBittorrent fallito")

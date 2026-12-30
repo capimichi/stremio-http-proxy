@@ -15,6 +15,29 @@ def _login_ok(request):
     return httpx.Response(200, text="Ok.", headers={"set-cookie": "SID=abc; path=/"})
 
 
+def test_login_accepts_204_no_content_with_sid_cookie():
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/api/v2/auth/login":
+            seen.append("login")
+            return httpx.Response(204, headers={"set-cookie": "SID=abc; path=/"})
+        return httpx.Response(200, json=[])
+
+    assert asyncio.run(_client(handler).get_torrents()) == []
+    assert seen == ["login"]
+
+
+def test_login_rejects_200_without_ok_body_or_sid():
+    def handler(request):
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Fails.", headers={"set-cookie": "SID=abc; path=/"})
+        return httpx.Response(200, json=[])
+
+    with pytest.raises(QbittorrentError):
+        asyncio.run(_client(handler).get_torrents())
+
+
 def test_get_torrent_parses_fields_and_tags():
     def handler(request):
         if request.url.path == "/api/v2/auth/login":
