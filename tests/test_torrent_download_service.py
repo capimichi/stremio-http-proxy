@@ -717,6 +717,25 @@ async def test_sync_stall_only_in_download_activity_and_ignores_queued_checking_
 
 
 @pytest.mark.asyncio
+async def test_sync_stall_uses_subsecond_last_progress_precision(sync_env):
+    """Regression: on MariaDB FLOAT timestamps at epoch ~1.8e9 rounded by up to 64 s,
+    failing a download that had just made progress. DOUBLE storage must preserve
+    the sub-second timestamp the stall check compares against."""
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    progress_at = time.time() - 560  # inside the 600 s stall window
+    env.cm._write_entry(key, env.cm.get_entry(key).model_copy(update={"last_progress_at": progress_at}))
+    assert env.cm.get_entry(key).last_progress_at == pytest.approx(progress_at, abs=1e-6)
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledDL", progress=0.1, has_metadata=True)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.DOWNLOADING
+
+
+@pytest.mark.asyncio
 async def test_sync_error_states_fail_and_release(sync_env):
     for state in ("error", "missingFiles"):
         qb = SyncQb()

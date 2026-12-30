@@ -1,4 +1,4 @@
-from sqlalchemy import Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Double, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -28,6 +28,6 @@ class PlaybackHistory(Base):
     source_link: Mapped[str | None] = mapped_column(Text, nullable=True)
     infohash: Mapped[str | None] = mapped_column(String(40), nullable=True)
     file_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    played_at: Mapped[float] = mapped_column(Float, nullable=False)
+    played_at: Mapped[float] = mapped_column(Double, nullable=False)
     duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     progress_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)

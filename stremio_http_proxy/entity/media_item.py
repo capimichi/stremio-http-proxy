@@ -1,4 +1,4 @@
-from sqlalchemy import Float, ForeignKey, Index, Integer, Text, UniqueConstraint
+from sqlalchemy import Double, ForeignKey, Index, Integer, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -20,5 +20,5 @@ class MediaItem(Base):
     overview: Mapped[str | None] = mapped_column(Text, nullable=True)
     thumbnail: Mapped[str | None] = mapped_column(Text, nullable=True)
     release_date: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[float] = mapped_column(Float, nullable=False)
-    last_accessed_at: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    last_accessed_at: Mapped[float] = mapped_column(Double, nullable=False)

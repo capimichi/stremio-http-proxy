@@ -1,4 +1,4 @@
-from sqlalchemy import Float, Index, Integer, String, Text
+from sqlalchemy import Double, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -22,5 +22,5 @@ class Media(Base):
     poster: Mapped[str | None] = mapped_column(Text, nullable=True)
     backdrop: Mapped[str | None] = mapped_column(Text, nullable=True)
     overview: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[float] = mapped_column(Float, nullable=False)
-    last_accessed_at: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    last_accessed_at: Mapped[float] = mapped_column(Double, nullable=False)

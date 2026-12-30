@@ -1,5 +1,5 @@
 import sqlalchemy as sa
-from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Double, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -25,15 +25,15 @@ class CacheEntry(Base):
     category: Mapped[str | None] = mapped_column(String(64), nullable=True)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     tmp_path: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[float | None] = mapped_column(Float, nullable=True)
-    last_accessed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
-    completed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[float | None] = mapped_column(Double, nullable=True)
+    last_accessed_at: Mapped[float | None] = mapped_column(Double, nullable=True)
+    completed_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     downloaded_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     expected_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     progress_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
     download_speed_bytes_per_second: Mapped[float | None] = mapped_column(Float, nullable=True)
-    last_progress_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_progress_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     priority: Mapped[int | None] = mapped_column(Integer, nullable=True, default=100)
     attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True, default=3)
@@ -42,10 +42,10 @@ class CacheEntry(Base):
     media_item_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("media_items.id", ondelete="SET NULL"), nullable=True
     )
-    available_at: Mapped[float | None] = mapped_column(Float, nullable=True)
-    claimed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    available_at: Mapped[float | None] = mapped_column(Double, nullable=True)
+    claimed_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    processing_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    processing_expires_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     content_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     qb_file_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
