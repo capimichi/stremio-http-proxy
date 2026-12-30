@@ -1064,7 +1064,7 @@ class CacheManager:
         return None
 
     def _to_model(self, record: CacheEntryRecord) -> CacheEntryModel:
-        content_id = self._resolve_content_id(record.media_item_id)
+        content_id = self._resolve_content_id(record.media_item_id) or getattr(record, "content_id", None)
         return CacheEntryModel(
             cache_key=record.cache_key,
             infohash=record.infohash,
@@ -1128,6 +1128,8 @@ class CacheManager:
         record.max_attempts = entry.max_attempts
         record.trigger = entry.trigger
         record.content_type = entry.content_type
+        if hasattr(entry, "content_id"):
+            record.content_id = entry.content_id
         record.media_item_id = entry.media_item_id
         record.available_at = entry.available_at
         record.claimed_at = entry.claimed_at

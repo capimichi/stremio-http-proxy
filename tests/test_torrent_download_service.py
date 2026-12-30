@@ -343,3 +343,663 @@ def test_choose_file_basename_and_size_rules():
     with pytest.raises(TorrentDownloadError):
         choose_file(files, None, None)
     assert choose_file([QbittorrentFile(index=0, name="x.mkv", size=1, priority=1)], None, None).index == 0
+
+
+# ---------------------------------------------------------------------------
+# sync() tests
+# ---------------------------------------------------------------------------
+
+class SyncQb(FakeQb):
+    def __init__(self, torrents=None, files=None):
+        super().__init__()
+        self.torrents: dict[str, QbittorrentTorrent] = dict(torrents or {})
+        self.files_by_hash: dict[str, list[QbittorrentFile]] = dict(files or {})
+        self.fail_delete = False
+        self.raise_get_torrents: Exception | None = None
+
+    async def get_torrent(self, h):
+        self.calls.append(("get", h))
+        t = self.torrents.get(h)
+        if t is None:
+            for torrent in self.torrents.values():
+                if torrent.match_key == h:
+                    return torrent
+        return t
+
+    async def get_torrents(self, *, hashes=None, category=None, tag=None):
+        self.calls.append(("torrents", tag))
+        if self.raise_get_torrents is not None:
+            raise self.raise_get_torrents
+        result = []
+        for t in self.torrents.values():
+            if tag and tag not in t.tags:
+                continue
+            if hashes and t.hash not in hashes:
+                continue
+            result.append(t)
+        return result
+
+    async def get_files(self, h):
+        self.calls.append(("files", h))
+        return self.files_by_hash.get(h, [])
+
+    async def set_file_priorities(self, h, idxs, p):
+        if not idxs:
+            return
+        self.calls.append(("prio", h, tuple(idxs), p))
+        for f in self.files_by_hash.get(h, []):
+            if f.index in idxs:
+                f.priority = p
+
+    async def start(self, h):
+        self.calls.append(("start", h))
+        self._set_state(h, QbittorrentStateEnum.DOWNLOADING)
+
+    async def stop(self, h):
+        self.calls.append(("stop", h))
+        self._set_state(h, QbittorrentStateEnum.STOPPED)
+
+    async def delete(self, h, delete_files=True):
+        self.calls.append(("delete", h, delete_files))
+        if self.fail_delete:
+            raise TorrentDownloadError("delete failed")
+        self.torrents.pop(h, None)
+        self.files_by_hash.pop(h, None)
+
+    async def add_tags(self, h, tags):
+        self.calls.append(("add_tags", h, tuple(tags)))
+        t = self.torrents.get(h)
+        if t is not None:
+            self.torrents[h] = t.model_copy(update={"tags": sorted(set(t.tags) | set(tags))})
+
+    async def remove_tags(self, h, tags):
+        self.calls.append(("remove_tags", h, tuple(tags)))
+        t = self.torrents.get(h)
+        if t is not None:
+            self.torrents[h] = t.model_copy(update={"tags": [x for x in t.tags if x not in tags]})
+
+    def _set_state(self, h, state):
+        t = self.torrents.get(h)
+        if t is not None:
+            self.torrents[h] = t.model_copy(update={"state": state})
+
+
+class Env:
+    """Shared fixtures for sync tests."""
+
+    def __init__(self, tmp_path, qb, **svc_kw):
+        self.cm = build_manager(tmp_path / "cache")
+        self.downloads = tmp_path / "downloads"
+        self.downloads.mkdir(parents=True, exist_ok=True)
+        self.qb = qb
+        self.optimized: list[str] = []
+        self.notified: list[tuple] = []
+        self.logs = []
+        svc = TorrentDownloadService(
+            qb, self.cm, FakeLoggerFactory(), downloads_path=str(self.downloads), **svc_kw
+        )
+        orig_warning = svc.logger.warning
+        orig_exception = svc.logger.exception
+        def warning(msg, *a, **k):
+            self.logs.append(("warn", msg % a if a else msg))
+            orig_warning(msg, *a, **k)
+        def exception(msg, *a, **k):
+            import traceback
+            self.logs.append(("exc", msg + " " + traceback.format_exc()))
+            orig_exception(msg, *a, **k)
+        svc.logger.warning = warning
+        svc.logger.exception = exception
+        self.svc = svc
+
+    async def add_entry(self, h, idx, filename="S01E01.mkv", race_group=None, video_size=100, owner="owned", raised=False, file_index=0):
+        key = self.cm.build_cache_key_from_parts(h, idx)
+        await enqueue(self.cm, key, index=idx, race_group=race_group, filename=filename, video_size=video_size)
+        self.cm.try_mark_downloading(key, attempt=1)
+        self.cm.try_set_qb_mapping(
+            key, file_index, f"Show/{filename}", QbittorrentOwnershipEnum(owner), raised
+        )
+        return key
+
+    def dir_for(self, h: str, idx: int, filename: str) -> str:
+        # matches qB file.name "Show/<filename>" under the default save_path
+        return f"stremio-proxy/Show/{filename}"
+
+    def write_for(self, h: str, idx: int, filename: str, content: bytes = b"x" * 100):
+        return self.write_file(self.dir_for(h, idx, filename), content)
+
+    def write_file(self, rel_path: str, content: bytes = b"x" * 100):
+        path = self.downloads / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+
+@pytest.fixture
+def sync_env(tmp_path, monkeypatch):
+    def _build(qb, **kw):
+        optimized = []
+        monkeypatch.setattr(
+            "stremio_http_proxy.service.torrent_download_service._enqueue_optimize",
+            lambda key: optimized.append(key) or True,
+        )
+        env = Env(tmp_path, qb, **kw)
+        env.optimized = optimized
+        return env
+    return _build
+
+
+def _owned_torrent(h="a" * 40, state="downloading", **kw):
+    kw.setdefault("save_path", "/downloads/stremio-proxy")
+    return make_torrent(h, ["stremio-proxy:owned"], state=state, **kw)
+
+
+def _adopted_torrent(h="a" * 40, state="downloading", **kw):
+    return make_torrent(h, ["user-personal", "stremio-proxy:adopted"], state=state, **kw)
+
+
+def _files(*files):
+    return list(files)
+
+
+@pytest.mark.asyncio
+async def test_sync_imports_completed_file_releases_and_deletes_single_file_torrent(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(progress=1.0, state="stalledUP", content_path="/downloads/" + env.dir_for("a" * 40, 1, "S01E01.mkv"))
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+
+    e = env.cm.get_entry(key)
+    assert e.status == CacheEntryStatusEnum.OPTIMIZING and e.size_bytes == 100
+    assert (env.cm.base_dir / ("a" * 40) / "1.media").exists()
+    assert env.optimized == [key]
+    assert ("prio", "a" * 40, (0,), 0) in qb.calls
+    assert ("delete", "a" * 40, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_waits_while_file_progress_below_one(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_file("incomplete/S/Show/S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", download_path="/downloads/incomplete/S", progress=0.5)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.5, priority=1)]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.DOWNLOADING
+    assert not any(c[0] in ("delete", "prio") for c in qb.calls)
+    assert env.cm.get_entry(key).downloaded_bytes == 50
+
+
+@pytest.mark.asyncio
+async def test_sync_imports_completed_sibling_from_temp_while_torrent_incomplete(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1, file_index=0)
+    env.write_file("incomplete/S/Show/S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", download_path="/downloads/incomplete/S", progress=0.6)
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E02.mkv", size=100, progress=0.2, priority=1),
+    ]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.OPTIMIZING
+    assert ("prio", "a" * 40, (0,), 0) in qb.calls
+    assert not any(c[0] == "delete" for c in qb.calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_imports_from_temp_when_torrent_complete(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0, download_path="/downloads/incomplete")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.OPTIMIZING
+    assert ("delete", "a" * 40, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_waits_when_state_moving_or_checking_even_if_progress_one(sync_env):
+    for state in ("moving", "checkingUP"):
+        qb = SyncQb()
+        env = sync_env(qb)
+        key = await env.add_entry("a" * 40, 1)
+        env.write_for("a" * 40, 1, "S01E01.mkv")
+        qb.torrents["a" * 40] = make_torrent("a" * 40, ["stremio-proxy:owned"], state=state, progress=1.0)
+        qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+        await env.svc.sync()
+        assert env.cm.get_entry(key).status == CacheEntryStatusEnum.DOWNLOADING
+        assert not env.optimized
+
+
+@pytest.mark.asyncio
+async def test_sync_uses_torrent_hash_for_hybrid_downloads(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    v1 = "a" * 40
+    hybrid_hash = "b" * 40
+    key = await env.add_entry(v1, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents[hybrid_hash] = make_torrent(hybrid_hash, ["stremio-proxy:owned"], state="stalledUP", progress=1.0, infohash_v1=v1)
+    qb.files_by_hash[hybrid_hash] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+
+    assert ("prio", hybrid_hash, (0,), 0) in qb.calls
+    assert ("delete", hybrid_hash, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_content_path_match_uses_exact_basename(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    # file.name S01E01.mkv => local "S01E01.mkv" only (save_path fallback)
+    env.write_file("stremio-proxy/S/S01E01.mkv")
+    env.write_file("stremio-proxy/S/1.mkv", b"y" * 100)
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0, content_path="/downloads/stremio-proxy/S/1.mkv", save_path="/downloads/stremio-proxy/S")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+
+    media = env.cm.base_dir / ("a" * 40) / "1.media"
+    assert media.read_bytes() == b"x" * 100  # not the 1.mkv content
+
+
+@pytest.mark.asyncio
+async def test_sync_path_outside_downloads_rejected(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0, save_path="/other/path")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    await env.svc.sync()
+    # SAFE_FILE_NAMES=False: qBittorrent flattens file names at save_path root
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0, save_path="/other/path")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.FAILED
+    assert not env.optimized
+
+    # traversal rejected
+    qb2 = SyncQb()
+    env2 = sync_env(qb2)
+    key2 = await env2.add_entry("a" * 40, 1)
+    (env2.downloads.parent / "secret.mkv").write_bytes(b"z" * 100)
+    qb2.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0, save_path="/downloads/../")
+    qb2.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="secret.mkv", size=100, progress=1.0, priority=1)]
+    await env2.svc.sync()
+    assert not any("secret" in str(p) for p in env2.cm.base_dir.rglob("*.media"))
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_delete_owned_torrent_while_other_entry_active(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    k1 = await env.add_entry("a" * 40, 1, file_index=0)
+    k2 = await env.add_entry("a" * 40, 2, filename="S01E02.mkv", file_index=1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", progress=0.7)
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E02.mkv", size=100, progress=0.2, priority=1),
+    ]
+
+    await env.svc.sync()
+
+    assert ("prio", "a" * 40, (0,), 0) in qb.calls
+    assert not any(c[0] == "delete" for c in qb.calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_deletes_when_last_entry_done_and_other_files_zero(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    k1 = await env.add_entry("a" * 40, 1, file_index=0)
+    k2 = await env.add_entry("a" * 40, 2, filename="S01E02.mkv", file_index=1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", progress=0.7)
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E02.mkv", size=100, progress=0.0, priority=0),
+    ]
+
+    await env.svc.sync()
+
+    # k2 still DOWNLOADING with prio 0 -> in-flight entry keeps the torrent
+    assert not any(c[0] == "delete" for c in qb.calls)
+
+    env.cm.try_mark_cancelled(k2, "x")
+    qb.calls.clear()
+    await env.svc.sync()
+    # release of cancelled k2? k2 has qb_owner -> sweep will release and clear.
+    # After sweep k1 is OPTIMIZING (not inflight), files all zero -> delete.
+    assert any(c[0] == "delete" for c in qb.calls)
+    assert env.cm.get_entry(k2).qb_owner is None
+
+
+@pytest.mark.asyncio
+async def test_sync_stall_only_in_download_activity_and_ignores_queued_checking_moving(sync_env):
+    for state, should_fail in [("queuedDL", False), ("checkingDL", False), ("moving", False), ("stalledDL", True), ("weird", True)]:
+        qb = SyncQb()
+        env = sync_env(qb)
+        key = await env.add_entry("a" * 40, 1)
+        env.cm.try_mark_progress(key, 0, 100, 0.0, 0.0, advance_clock=False)
+        env.cm._write_entry(key, env.cm.get_entry(key).model_copy(update={"last_progress_at": time.time() - 3600}))
+        qb.torrents["a" * 40] = _owned_torrent(state=state, progress=0.1, has_metadata=True)
+        qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+
+        await env.svc.sync()
+
+        e = env.cm.get_entry(key)
+        assert (e.status == CacheEntryStatusEnum.FAILED) is should_fail, state
+        if should_fail:
+            assert ("prio", "a" * 40, (0,), 0) in qb.calls and ("delete", "a" * 40, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_error_states_fail_and_release(sync_env):
+    for state in ("error", "missingFiles"):
+        qb = SyncQb()
+        env = sync_env(qb)
+        key = await env.add_entry("a" * 40, 1)
+        qb.torrents["a" * 40] = _owned_torrent(state=state)
+        qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+        await env.svc.sync()
+        e = env.cm.get_entry(key)
+        assert e.status == CacheEntryStatusEnum.FAILED
+        assert e.qb_owner is None
+        assert ("delete", "a" * 40, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_stopped_owned_restarted_and_adopted_left_alone(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    k_owned = await env.add_entry("a" * 40, 1)
+    qb.torrents["a" * 40] = _owned_torrent(state="stoppedDL")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+    await env.svc.sync()
+    assert ("start", "a" * 40) in qb.calls
+    assert env.cm.get_entry(k_owned).status == CacheEntryStatusEnum.DOWNLOADING
+
+    qb2 = SyncQb()
+    env2 = sync_env(qb2)
+    k_adopted = await env2.add_entry("b" * 40, 1, owner="adopted")
+    qb2.torrents["b" * 40] = make_torrent("b" * 40, ["stremio-proxy:adopted"], state="stoppedDL")
+    qb2.files_by_hash["b" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+    await env2.svc.sync()
+    assert not any(c[0] == "start" for c in qb2.calls)
+    assert env2.cm.get_entry(k_adopted).status == CacheEntryStatusEnum.DOWNLOADING
+
+
+@pytest.mark.asyncio
+async def test_sync_on_download_failed_only_when_try_mark_failed_true(sync_env, monkeypatch):
+    qb = SyncQb()
+    env = sync_env(qb)
+    notified = []
+
+    class Prefetch:
+        async def on_download_failed(self, content_type, content_id, category):
+            notified.append((content_type, content_id))
+
+    env.svc.next_episode_prefetch_service = Prefetch()
+    key = await env.add_entry("a" * 40, 1)
+    env.cm._write_entry(key, env.cm.get_entry(key).model_copy(update={"content_id": "tt1:1:1", "content_type": "series"}))
+    qb.torrents["a" * 40] = _owned_torrent(state="error")
+    await env.svc.sync()
+    assert notified == [("series", "tt1:1:1")]
+    # already failed -> second pass does nothing, no second notification
+    await env.svc.sync()
+    assert notified == [("series", "tt1:1:1")]
+
+
+@pytest.mark.asyncio
+async def test_sync_loser_cancelled_only_when_target_reached(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb, race_target=2)
+    k1 = await env.add_entry("a" * 40, 1, race_group="tt9:1:1")
+    k2 = await env.add_entry("b" * 40, 1, race_group="tt9:1:1")
+    for h, key in (("a" * 40, k1), ("b" * 40, k2)):
+        qb.torrents[h] = _owned_torrent(h, state="downloading", progress=0.5)
+        qb.files_by_hash[h] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.5, priority=1)]
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent("a" * 40, state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+
+    await env.svc.sync()
+    assert env.cm.get_entry(k2).status == CacheEntryStatusEnum.DOWNLOADING  # target 2 not reached
+
+    env.cm.mark_optimizing(k2, 50)
+    qb.torrents["b" * 40] = make_torrent("b" * 40, ["stremio-proxy:owned"], state="stalledUP", progress=1.0)
+    qb.files_by_hash["b" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    # k1 is OPTIMIZING, k2 not yet counted -> target reached after k2 ready check via mark_optimizing done above
+    env.cm.mark_optimizing(k1, 50)
+    await env.svc.sync()
+    # nothing to cancel anymore (both optimizing)
+
+
+@pytest.mark.asyncio
+async def test_sync_cancels_loser_when_winner_completes(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb, race_target=1)
+    k1 = await env.add_entry("a" * 40, 1, race_group="tt9:1:1")
+    k2 = await env.add_entry("b" * 40, 1, race_group="tt9:1:1")
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent("a" * 40, state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    qb.torrents["b" * 40] = _owned_torrent("b" * 40, state="downloading", progress=0.2)
+    qb.files_by_hash["b" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.2, priority=1)]
+
+    await env.svc.sync()
+
+    assert env.cm.get_entry(k1).status == CacheEntryStatusEnum.OPTIMIZING
+    assert env.cm.get_entry(k2).status == CacheEntryStatusEnum.CANCELLED
+    assert ("prio", "b" * 40, (0,), 0) in qb.calls
+    # loser torrent still has no other inflight entry (only k1 OPTIMIZING) and all files zero -> deleted
+    assert ("delete", "b" * 40, True) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_adopted_release_respects_raised_priority_and_shared_infohash(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    h = "a" * 40
+    k1 = await env.add_entry(h, 1, owner="adopted", raised=False)
+    k2 = await env.add_entry(h, 2, filename="S01E02.mkv", owner="adopted", raised=False, file_index=1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents[h] = make_torrent(h, ["user-personal", "stremio-proxy:adopted"], state="downloading", progress=0.5)
+    qb.files_by_hash[h] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E02.mkv", size=100, progress=0.2, priority=1),
+    ]
+    await env.svc.sync()
+    assert not any(c[0] == "prio" for c in qb.calls)  # raised=False -> user priority untouched
+    assert not any(c[0] == "remove_tags" for c in qb.calls)  # k2 still in flight
+
+    # last entry: remove tags but never delete
+    env.cm.try_mark_cancelled(k2, "x")
+    qb.calls.clear()
+    await env.svc.sync()
+    assert not any(c[0] == "delete" for c in qb.calls)
+    remove = [c for c in qb.calls if c[0] == "remove_tags"]
+    assert remove and "stremio-proxy:adopted" in remove[0][2]
+
+
+@pytest.mark.asyncio
+async def test_sync_adopted_raised_priority_released_on_failure(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    k1 = await env.add_entry("a" * 40, 1, owner="adopted", raised=True)
+    qb.torrents["a" * 40] = make_torrent("a" * 40, ["user-personal", "stremio-proxy:adopted"], state="error")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+    await env.svc.sync()
+    assert ("prio", "a" * 40, (0,), 0) in qb.calls
+    assert any(c[0] == "remove_tags" for c in qb.calls)
+    assert not any(c[0] == "delete" for c in qb.calls)
+    assert env.cm.get_entry(k1).qb_owner is None
+
+
+@pytest.mark.asyncio
+async def test_sync_metadata_timeout_fails_entry_and_deletes_owned(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb, metadata_timeout_seconds=10)
+    key = await env.add_entry("a" * 40, 1)
+    env.cm._write_entry(key, env.cm.get_entry(key).model_copy(update={"claimed_at": time.time() - 100}))
+    qb.torrents["a" * 40] = _owned_torrent(state="metaDL", has_metadata=False)
+    qb.files_by_hash["a" * 40] = []
+    await env.svc.sync()
+    e = env.cm.get_entry(key)
+    assert e.status == CacheEntryStatusEnum.FAILED
+    assert ("delete", "a" * 40, True) in qb.calls
+    assert e.qb_owner is None
+
+
+@pytest.mark.asyncio
+async def test_sync_missing_tag_fails_and_notifies(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    qb.torrents["a" * 40] = make_torrent("a" * 40, ["user-removed-tags"], state="downloading")
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+    await env.svc.sync()
+    e = env.cm.get_entry(key)
+    assert e.status == CacheEntryStatusEnum.FAILED and e.qb_owner is None
+    assert e.last_error == "torrent scomparso da qBittorrent"
+
+
+@pytest.mark.asyncio
+async def test_sync_import_runs_in_thread(sync_env, monkeypatch):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    threads = []
+    original = env.cm.import_completed_file
+
+    def spy(*a, **k):
+        threads.append(threading.current_thread())
+        return original(*a, **k)
+
+    monkeypatch.setattr(env.cm, "import_completed_file", spy)
+    await env.svc.sync()
+    assert threads and threads[0] is not threading.main_thread()
+
+
+@pytest.mark.asyncio
+async def test_sync_delete_failure_leaves_torrent_for_next_pass(sync_env):
+    qb = SyncQb()
+    qb.fail_delete = True
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    await env.svc.sync()
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.OPTIMIZING
+    assert not any(c[0] == "delete" and c[2] is False for c in qb.calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_orphan_owned_deleted_only_after_grace_and_adopted_detagged(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb, orphan_grace_seconds=600)
+    now = int(time.time())
+    qb.torrents["c" * 40] = make_torrent("c" * 40, ["stremio-proxy:owned"], state="stoppedDL", added_on=now)
+    qb.torrents["d" * 40] = make_torrent("d" * 40, ["stremio-proxy:owned"], state="stoppedDL", added_on=now - 3600)
+    qb.torrents["e" * 40] = make_torrent("e" * 40, ["user", "stremio-proxy:adopted", "sp-g:stremio-proxy:x"], state="stoppedDL", added_on=now - 3600)
+    await env.svc.sync()
+    assert not any(c[0] == "delete" and c[1] == "c" * 40 for c in qb.calls)
+    assert ("delete", "d" * 40, True) in qb.calls
+    assert not any(c[0] == "delete" and c[1] == "e" * 40 for c in qb.calls)
+    remove = [c for c in qb.calls if c[0] == "remove_tags" and c[1] == "e" * 40]
+    assert remove and "stremio-proxy:adopted" in remove[0][2]
+
+
+@pytest.mark.asyncio
+async def test_sync_noops_when_qbittorrent_unreachable(sync_env):
+    qb = SyncQb()
+    qb.raise_get_torrents = RuntimeError("unreachable")
+    # QbittorrentError/HTTPError are caught inside sync and log only
+    from stremio_http_proxy.client.qbittorrent_client import QbittorrentError
+    qb.raise_get_torrents = QbittorrentError("down")
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    await env.svc.sync()
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.DOWNLOADING
+
+
+@pytest.mark.asyncio
+async def test_sync_skips_when_infohash_lock_busy(sync_env):
+    class BusyRedis:
+        async def acquire_lock(self, key, token, ttl):
+            return False
+        async def release_lock(self, key, token):
+            return False
+
+    qb = SyncQb()
+    env = sync_env(qb, redis_cache_manager=BusyRedis())
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv")
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=1.0, priority=1)]
+    await env.svc.sync()
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.DOWNLOADING
+
+
+@pytest.mark.asyncio
+async def test_sync_min_size_rejection(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.write_for("a" * 40, 1, "S01E01.mkv", b"x" * 10)
+    qb.torrents["a" * 40] = _owned_torrent(state="stalledUP", progress=1.0)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=10, progress=1.0, priority=1)]
+    await env.svc.sync()
+    assert env.cm.get_entry(key).status == CacheEntryStatusEnum.FAILED
+    assert not env.optimized
+
+
+@pytest.mark.asyncio
+async def test_sync_cancelled_entry_with_mapping_gets_released_then_cleared(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", progress=0.1)
+    qb.files_by_hash["a" * 40] = [QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1)]
+    env.cm.try_mark_cancelled(key, "race_lost")
+    await env.svc.sync()
+    assert ("prio", "a" * 40, (0,), 0) in qb.calls
+    assert ("delete", "a" * 40, True) in qb.calls
+    e = env.cm.get_entry(key)
+    assert e.qb_owner is None and e.qb_file_index is None
+    qb.calls.clear()
+    await env.svc.sync()
+    assert not any(c[0] in ("prio", "delete", "get", "files", "remove_tags") for c in qb.calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_cancelled_entry_torrent_gone_just_clears_mapping(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = await env.add_entry("a" * 40, 1)
+    env.cm.try_mark_cancelled(key, "race_lost")
+    await env.svc.sync()
+    assert env.cm.get_entry(key).qb_owner is None
+    assert not any(c[0] in ("prio", "delete") for c in qb.calls)

@@ -27,12 +27,14 @@ def upgrade() -> None:
         batch.add_column(sa.Column("race_group", sa.String(128), nullable=True))
         batch.add_column(sa.Column("source_filename", sa.Text(), nullable=True))
         batch.add_column(sa.Column("source_video_size", sa.BigInteger(), nullable=True))
+        batch.add_column(sa.Column("content_id", sa.String(64), nullable=True))
         batch.create_index("ix_cache_entries_race_group", ["race_group"])
 
 
 def downgrade() -> None:
     with op.batch_alter_table("cache_entries") as batch:
         batch.drop_index("ix_cache_entries_race_group")
+        batch.drop_column("content_id")
         batch.drop_column("source_video_size")
         batch.drop_column("source_filename")
         batch.drop_column("race_group")

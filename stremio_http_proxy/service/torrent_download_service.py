@@ -450,3 +450,372 @@ class TorrentDownloadService:
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(STOP_POLL_INTERVAL_SECONDS)
+
+
+
+    async def sync(self) -> None:
+        if not self.qbittorrent_client.configured:
+            return
+        try:
+            owned = await self.qbittorrent_client.get_torrents(tag=self.tag_owned)
+            adopted = await self.qbittorrent_client.get_torrents(tag=self.tag_adopted)
+        except (QbittorrentError, httpx.HTTPError) as exc:
+            self.logger.warning("sync qBittorrent non raggiungibile: %s", exc)
+            return
+        by_hash: dict[str, QbittorrentTorrent] = {}
+        for torrent in [*owned, *adopted]:
+            by_hash.setdefault(torrent.match_key, torrent)
+
+        entries = [
+            entry
+            for _, entry in self.cache_manager.list_entries_by_status(CacheEntryStatusEnum.DOWNLOADING.value)
+            if entry.qb_owner is not None or extract_infohash(entry.source_link)
+        ]
+        groups: dict[str, list[CacheEntry]] = {}
+        for entry in entries:
+            groups.setdefault(entry.infohash or "", []).append(entry)
+
+        for infohash, group in groups.items():
+            try:
+                async with self._infohash_lock(infohash, busy_ok=True) as acquired:
+                    if not acquired:
+                        continue
+                    for entry in group:
+                        try:
+                            await self._process_entry(entry, by_hash.get(infohash), by_hash)
+                        except (QbittorrentError, httpx.HTTPError) as exc:
+                            self.logger.warning("sync errore per %s: %s", entry.cache_key, exc)
+                        except Exception:
+                            self.logger.exception("sync errore inatteso per %s", entry.cache_key)
+            except Exception:
+                self.logger.exception("sync errore sul gruppo %s", infohash)
+
+        await self._sweep_cancelled(by_hash)
+        await self._cleanup_orphans(by_hash.values())
+
+    def _current_downloading(self, cache_key: str) -> CacheEntry | None:
+        fresh = self.cache_manager.get_entry(cache_key)
+        if fresh.status != CacheEntryStatusEnum.DOWNLOADING:
+            return None
+        return fresh
+
+    async def _process_entry(
+        self,
+        entry: CacheEntry,
+        torrent: QbittorrentTorrent | None,
+        by_hash: dict[str, QbittorrentTorrent],
+    ) -> None:
+        cache_key = entry.cache_key
+        if self._current_downloading(cache_key) is None:
+            return
+        now = time.time()
+        if torrent is None:
+            if entry.qb_owner is not None:
+                failed = self.cache_manager.try_mark_failed(
+                    cache_key, "torrent scomparso da qBittorrent", attempt=entry.attempt
+                )
+                self.cache_manager.clear_qb_mapping(cache_key)
+                if failed:
+                    await self._notify_failed(entry)
+            return
+
+        qhash = torrent.hash
+        owner = (
+            QbittorrentOwnershipEnum.OWNED
+            if self.tag_owned in torrent.tags
+            else QbittorrentOwnershipEnum.ADOPTED
+            if self.tag_adopted in torrent.tags
+            else None
+        )
+        if owner is None:
+            failed = self.cache_manager.try_mark_failed(
+                cache_key, "torrent non più gestito (tag mancante)", attempt=entry.attempt
+            )
+            self.cache_manager.clear_qb_mapping(cache_key)
+            if failed:
+                await self._notify_failed(entry)
+            return
+
+        state = torrent.state
+        if state.is_error():
+            failed = self.cache_manager.try_mark_failed(
+                cache_key, "qBittorrent errore torrent", attempt=entry.attempt
+            )
+            if failed:
+                await self._release_entry(entry, qhash, by_hash)
+                self.cache_manager.clear_qb_mapping(cache_key)
+                await self._notify_failed(entry)
+            return
+
+        if not torrent.has_metadata:
+            started = entry.claimed_at or entry.created_at or now
+            if now - started > self.metadata_timeout_seconds:
+                if self.cache_manager.try_mark_failed(
+                    cache_key, "timeout metadati qBittorrent", attempt=entry.attempt
+                ):
+                    await self._release_entry(entry, qhash, by_hash)
+                    self.cache_manager.clear_qb_mapping(cache_key)
+                    await self._notify_failed(entry)
+            else:
+                self._touch(cache_key, entry)
+            return
+
+        if entry.qb_file_index is None:
+            try:
+                prepared = await self._prepare(cache_key, qhash, entry, owner, zero_others=False)
+            except TorrentDownloadError as exc:
+                if self.cache_manager.try_mark_failed(cache_key, str(exc), attempt=entry.attempt):
+                    await self._release_entry(entry, qhash, by_hash)
+                    self.cache_manager.clear_qb_mapping(cache_key)
+                    await self._notify_failed(entry)
+                return
+            if not prepared:
+                return
+            recheck = self._current_downloading(cache_key)
+            if recheck is None or recheck.qb_file_index is None:
+                return
+            entry = recheck
+
+        files = await self.qbittorrent_client.get_files(qhash)
+        file = next((f for f in files if f.index == entry.qb_file_index), None)
+        if file is None:
+            if self.cache_manager.try_mark_failed(cache_key, "file mancante nel torrent", attempt=entry.attempt):
+                await self._release_entry(entry, qhash, by_hash)
+                self.cache_manager.clear_qb_mapping(cache_key)
+                await self._notify_failed(entry)
+            return
+
+        completed = file.progress >= 1.0 and state not in (
+            QbittorrentStateEnum.MOVING, QbittorrentStateEnum.CHECKING,
+        )
+        if completed:
+            local = self._local_path_for(torrent, file)
+            if local is None:
+                if state.is_seeding() and torrent.progress >= 1.0:
+                    await self._fail_and_release(entry, qhash, by_hash, "file fuori da /downloads")
+                else:
+                    self._touch(cache_key, entry)
+                return
+            if local.stat().st_size != file.size:
+                if state.is_seeding() and torrent.progress >= 1.0:
+                    await self._fail_and_release(entry, qhash, by_hash, "dimensione file non corrisponde")
+                else:
+                    self._touch(cache_key, entry)
+                return
+            if file.size < self.cache_manager.get_min_cache_size():
+                await self._fail_and_release(entry, qhash, by_hash, "file troppo piccolo")
+                return
+            await self._import_and_release(entry, torrent, file, owner, local, by_hash)
+            return
+
+        if state.is_stopped():
+            if owner == QbittorrentOwnershipEnum.OWNED:
+                await self.qbittorrent_client.start(qhash)
+                self.cache_manager.try_mark_progress(
+                    cache_key, entry.downloaded_bytes or 0, entry.expected_bytes,
+                    entry.progress_percent, 0.0, advance_clock=True,
+                )
+            return
+
+        downloaded = int(file.size * (file.progress or 0.0))
+        advance = downloaded > (entry.downloaded_bytes or 0)
+        if state.is_healthy_waiting() or state.is_moving():
+            advance = True
+        self.cache_manager.try_mark_progress(
+            cache_key, downloaded, file.size, (file.progress or 0.0) * 100, torrent.dlspeed,
+            advance_clock=advance,
+        )
+        if state.is_downloading_activity():
+            last = entry.last_progress_at or entry.claimed_at or entry.created_at or now
+            if now - last > self.stall_seconds:
+                await self._fail_and_release(entry, qhash, by_hash, "stallo download qBittorrent")
+
+    async def _fail_and_release(
+        self,
+        entry: CacheEntry,
+        qhash: str,
+        by_hash: dict[str, QbittorrentTorrent],
+        reason: str,
+    ) -> None:
+        if not self.cache_manager.try_mark_failed(entry.cache_key, reason, attempt=entry.attempt):
+            return
+        await self._release_entry(entry, qhash, by_hash)
+        self.cache_manager.clear_qb_mapping(entry.cache_key)
+        await self._notify_failed(entry)
+
+    def _touch(self, cache_key: str, entry: CacheEntry) -> None:
+        self.cache_manager.try_mark_progress(
+            cache_key, entry.downloaded_bytes or 0, entry.expected_bytes, entry.progress_percent,
+            0.0, advance_clock=True,
+        )
+
+    def _local_path_for(self, torrent: QbittorrentTorrent, file: QbittorrentFile) -> Path | None:
+        base = Path(self.downloads_path).resolve()
+        clean_name = file.name.replace("\\", "/").lstrip("/")
+        candidates: list[PurePosixPath] = []
+        if torrent.content_path:
+            content = PurePosixPath(torrent.content_path)
+            if content.name == PurePosixPath(clean_name).name:
+                candidates.append(content)
+        if torrent.save_path:
+            candidates.append(PurePosixPath(torrent.save_path) / clean_name)
+        if torrent.download_path:
+            candidates.append(PurePosixPath(torrent.download_path) / clean_name)
+        for candidate in candidates:
+            try:
+                rel = candidate.relative_to(QB_REMOTE_DOWNLOADS)
+            except ValueError:
+                self.logger.warning("percorso qBittorrent fuori da /downloads: %s", candidate)
+                continue
+            local = (base / rel).resolve()
+            if not local.is_relative_to(base):
+                self.logger.warning("percorso qBittorrent non valido: %s", candidate)
+                continue
+            if local.is_file():
+                return local
+        return None
+
+    async def _import_and_release(
+        self,
+        entry: CacheEntry,
+        torrent: QbittorrentTorrent,
+        file: QbittorrentFile,
+        owner: QbittorrentOwnershipEnum,
+        local: Path,
+        by_hash: dict[str, QbittorrentTorrent],
+    ) -> None:
+        cache_key = entry.cache_key
+        qhash = torrent.hash
+        try:
+            size = await asyncio.to_thread(
+                self.cache_manager.import_completed_file, cache_key, str(local), self.hardlink_base
+            )
+        except OSError as exc:
+            self.logger.warning("import %s fallito, ritento: %s", cache_key, exc)
+            self._touch(cache_key, entry)
+            return
+        if not self.cache_manager.try_mark_optimizing(cache_key, size):
+            # Cancelled while copying: drop the imported file and release.
+            self.cache_manager.get_media_path(cache_key).unlink(missing_ok=True)
+            cancelled = self.cache_manager.get_entry(cache_key)
+            await self._release_entry(cancelled, qhash, by_hash)
+            self.cache_manager.clear_qb_mapping(cache_key)
+            return
+        if not _enqueue_optimize(cache_key):
+            self.cache_manager.mark_ready(cache_key, size)
+        if file.priority > 0 and (
+            owner == QbittorrentOwnershipEnum.OWNED
+            or (owner == QbittorrentOwnershipEnum.ADOPTED and entry.qb_raised_priority)
+        ):
+            await self.qbittorrent_client.set_file_priorities(qhash, [file.index], 0)
+        await self._maybe_delete_or_detag(qhash, torrent, entry.infohash or "")
+        if entry.race_group and (
+            self.cache_manager.count_ready_or_optimizing_for_race_group(entry.race_group) >= self.race_target
+        ):
+            await self._cancel_group_losers(entry.race_group, cache_key)
+
+    async def _maybe_delete_or_detag(
+        self, qhash: str, torrent: QbittorrentTorrent | None, infohash: str
+    ) -> None:
+        if torrent is None:
+            return
+        other_inflight = self.cache_manager.list_inflight_entries_by_infohash(infohash)
+        owned = self.tag_owned in torrent.tags
+        if owned:
+            files = await self.qbittorrent_client.get_files(qhash)
+            all_zero = all(f.priority == 0 for f in files)
+            if not other_inflight and all_zero:
+                try:
+                    await self.qbittorrent_client.delete(qhash, delete_files=True)
+                except (QbittorrentError, httpx.HTTPError) as exc:
+                    self.logger.warning("delete %s fallito, ritento al prossimo giro: %s", qhash, exc)
+        elif not other_inflight:
+            tags = [self.tag_adopted] + self.group_tags_from(torrent)
+            try:
+                await self.qbittorrent_client.remove_tags(qhash, tags)
+            except (QbittorrentError, httpx.HTTPError) as exc:
+                self.logger.warning("remove_tags %s fallito: %s", qhash, exc)
+
+    async def _release_entry(
+        self, entry: CacheEntry, qhash: str | None, by_hash: dict[str, QbittorrentTorrent]
+    ) -> None:
+        infohash = entry.infohash or ""
+        torrent = by_hash.get(infohash)
+        if qhash is not None and torrent is not None and torrent.hash != qhash:
+            torrent = None
+        if torrent is None and qhash is None:
+            torrent = await self._get_torrent(infohash)
+        elif torrent is None and qhash is not None:
+            torrent = await self._get_torrent(qhash)
+        if torrent is None:
+            return
+        current_hash = torrent.hash
+        files = await self.qbittorrent_client.get_files(current_hash)
+        if entry.qb_file_index is not None:
+            file = next((f for f in files if f.index == entry.qb_file_index), None)
+            if file is not None and file.priority > 0 and (
+                entry.qb_owner == QbittorrentOwnershipEnum.OWNED or entry.qb_raised_priority
+            ):
+                await self.qbittorrent_client.set_file_priorities(current_hash, [file.index], 0)
+        await self._maybe_delete_or_detag(current_hash, torrent, infohash)
+
+    async def _cancel_group_losers(self, race_group: str, winner_key: str) -> None:
+        for other in self.cache_manager.get_entries_by_race_group(race_group):
+            if other.cache_key == winner_key:
+                continue
+            if other.status not in (CacheEntryStatusEnum.QUEUED, CacheEntryStatusEnum.DOWNLOADING):
+                continue
+            try:
+                async with self._infohash_lock(other.infohash or "", busy_ok=True) as acquired:
+                    if not acquired:
+                        continue
+                    fresh = self.cache_manager.get_entry(other.cache_key)
+                    if not self.cache_manager.try_mark_cancelled(other.cache_key, "race_lost"):
+                        continue
+                    await self._release_entry(fresh, None, {})
+            except (QbittorrentError, httpx.HTTPError) as exc:
+                self.logger.warning("cancel loser %s errore: %s", other.cache_key, exc)
+
+    async def _sweep_cancelled(self, by_hash: dict[str, QbittorrentTorrent]) -> None:
+        for _, entry in self.cache_manager.list_entries_by_status(CacheEntryStatusEnum.CANCELLED.value):
+            if entry.qb_owner is None:
+                continue
+            try:
+                async with self._infohash_lock(entry.infohash or "", busy_ok=True) as acquired:
+                    if not acquired:
+                        continue
+                    fresh = self.cache_manager.get_entry(entry.cache_key)
+                    if fresh.status != CacheEntryStatusEnum.CANCELLED or fresh.qb_owner is None:
+                        continue
+                    await self._release_entry(fresh, None, by_hash)
+                    self.cache_manager.clear_qb_mapping(entry.cache_key)
+            except (QbittorrentError, httpx.HTTPError) as exc:
+                self.logger.warning("sweep cancelled %s errore: %s", entry.cache_key, exc)
+
+    async def _cleanup_orphans(self, torrents) -> None:
+        now = time.time()
+        for torrent in torrents:
+            try:
+                active = self.cache_manager.list_active_entries_by_infohash(torrent.match_key)
+                if active:
+                    continue
+                if now - (torrent.added_on or 0) <= self.orphan_grace_seconds:
+                    continue
+                if self.tag_owned in torrent.tags:
+                    await self.qbittorrent_client.delete(torrent.hash, delete_files=True)
+                elif self.tag_adopted in torrent.tags:
+                    await self.qbittorrent_client.remove_tags(
+                        torrent.hash, [self.tag_adopted] + self.group_tags_from(torrent)
+                    )
+            except (QbittorrentError, httpx.HTTPError) as exc:
+                self.logger.warning("cleanup orphan %s errore: %s", torrent.hash, exc)
+
+    async def _notify_failed(self, entry: CacheEntry) -> None:
+        if self.next_episode_prefetch_service is None or not entry.content_id:
+            return
+        try:
+            await self.next_episode_prefetch_service.on_download_failed(
+                entry.content_type, entry.content_id, entry.category
+            )
+        except Exception:
+            self.logger.exception("on_download_failed fallito per %s", entry.cache_key)

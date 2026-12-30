@@ -47,6 +47,7 @@ class CacheEntry(Base):
     claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     processing_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     qb_file_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     qb_rel_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     qb_owner: Mapped[str | None] = mapped_column(String(16), nullable=True)
