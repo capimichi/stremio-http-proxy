@@ -93,7 +93,10 @@ class PlaybackController:
         # Non-torrent direct HTTP / HLS streams
         if is_http:
             self._schedule_prefetch(content_type, content_id, category)
-            self._schedule_downloads(link, title, poster, category, index, content_type, content_id)
+            self._schedule_downloads(
+                link, title, poster, category, index, content_type, content_id,
+                filename=filename, video_size=video_size,
+            )
             return RedirectResponse(url=link, status_code=307)
 
         play_index = resolved.file_id if resolved is not None else (index if index is not None and index > 0 else 1)
@@ -101,7 +104,10 @@ class PlaybackController:
         self._schedule_prefetch(content_type, content_id, category)
         self._schedule_initialization(link, title, poster, category, play_index)
         if resolved is not None:
-            self._schedule_downloads(link, title, poster, category, resolved.file_id, content_type, content_id)
+            self._schedule_downloads(
+                link, title, poster, category, resolved.file_id, content_type, content_id,
+                filename=filename, video_size=video_size,
+            )
 
         return RedirectResponse(
             url=self.torrserver_client.build_play_url(link, title, poster, category, play_index),
@@ -177,6 +183,8 @@ class PlaybackController:
         index: int | None,
         content_type: str | None,
         content_id: str | None,
+        filename: str | None = None,
+        video_size: int | None = None,
     ) -> None:
         asyncio.create_task(
             self._enqueue_downloads_in_background(
@@ -187,6 +195,8 @@ class PlaybackController:
                 index,
                 content_type,
                 content_id,
+                filename=filename,
+                video_size=video_size,
             )
         )
 
@@ -231,6 +241,8 @@ class PlaybackController:
         index: int | None,
         content_type: str | None,
         content_id: str | None,
+        filename: str | None = None,
+        video_size: int | None = None,
     ) -> None:
         try:
             await self.download_queue_service.enqueue_download(
@@ -243,6 +255,8 @@ class PlaybackController:
                 trigger="playback",
                 content_type=content_type,
                 content_id=content_id,
+                filename=filename,
+                video_size=video_size,
             )
         except Exception:
             self.logger.exception("Unable to enqueue cache download work")

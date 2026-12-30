@@ -367,12 +367,29 @@ class CacheManager:
             CacheEntryStatusEnum.DOWNLOADING,
             CacheEntryStatusEnum.OPTIMIZING,
         }:
+            # Active entry (e.g. prefetched episode just played): keep its
+            # race_group and qBittorrent mapping, only backfill missing source
+            # metadata from the new request.
+            updates: dict = {}
+            if entry.source_filename is None and job.filename is not None:
+                updates["source_filename"] = job.filename
+            if entry.source_video_size is None and job.video_size is not None:
+                updates["source_video_size"] = job.video_size
+            if updates:
+                self._write_entry(job.cache_key, entry.model_copy(update=updates))
             return False
 
         now = time.time()
         updated = entry.model_copy(
             update={
                 "status": CacheEntryStatusEnum.QUEUED,
+                "race_group": job.race_group,
+                "source_filename": job.filename,
+                "source_video_size": job.video_size,
+                "qb_file_index": None,
+                "qb_rel_path": None,
+                "qb_owner": None,
+                "qb_raised_priority": False,
                 "title": job.title,
                 "source_link": job.link,
                 "poster": job.poster,

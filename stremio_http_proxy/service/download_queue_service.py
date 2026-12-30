@@ -33,6 +33,9 @@ class DownloadQueueService:
         trigger: str = "playback",
         content_type: str | None = None,
         content_id: str | None = None,
+        race_group: str | None = None,
+        filename: str | None = None,
+        video_size: int | None = None,
     ) -> bool:
         if not self.cache_enabled:
             return False
@@ -68,6 +71,9 @@ class DownloadQueueService:
             trigger=trigger,
             content_type=content_type,
             content_id=content_id,
+            race_group=race_group,
+            filename=filename,
+            video_size=video_size,
             media_item_id=media_item_id,
             enqueued_at=now,
             available_at=now,

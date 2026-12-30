@@ -702,3 +702,50 @@ def test_import_completed_file_hardlink_base_and_failure_cleanup(tmp_path, monke
         manager.import_completed_file(key, str(src), hardlink_base=str(base))
     assert existing.read_bytes() == b"x" * 5
     monkeypatch.setattr(os, "link", real_link)
+
+
+@pytest.mark.asyncio
+async def test_enqueue_play_on_prefetched_active_entry_keeps_race_group_and_mapping(tmp_path):
+    from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
+    from stremio_http_proxy.model.download_job import DownloadJob
+    import time as _time
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("a" * 40, 2)
+    assert await manager.enqueue_download(DownloadJob(
+        job_id="p", cache_key=key, link="magnet:?xt=urn:btih:" + "a" * 40, index=2,
+        race_group="tt1:1:2", filename="S01E01.mkv", video_size=100,
+        enqueued_at=_time.time(), available_at=_time.time(),
+    )) is True
+    manager.try_mark_downloading(key, attempt=1)
+    manager.try_set_qb_mapping(key, 1, "Show/S01E01.mkv", QbittorrentOwnershipEnum.OWNED, False)
+
+    enqueued = await manager.enqueue_download(DownloadJob(
+        job_id="play", cache_key=key, link="magnet:?xt=urn:btih:" + "a" * 40, index=2,
+        race_group=None, filename=None, video_size=None,
+        enqueued_at=_time.time(), available_at=_time.time(),
+    ))
+    assert enqueued is False
+    e = manager.get_entry(key)
+    assert e.race_group == "tt1:1:2" and e.qb_owner == QbittorrentOwnershipEnum.OWNED
+    assert e.qb_file_index == 1 and e.source_filename == "S01E01.mkv" and e.source_video_size == 100
+
+
+@pytest.mark.asyncio
+async def test_enqueue_inactive_entry_resets_qb_mapping(tmp_path):
+    from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
+    from stremio_http_proxy.model.download_job import DownloadJob
+    import time as _time
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("a" * 40, 2)
+    manager.try_mark_downloading(key, attempt=1)
+    manager.try_set_qb_mapping(key, 1, "Show/S01E01.mkv", QbittorrentOwnershipEnum.OWNED, True)
+    manager._write_entry(key, manager.get_entry(key).model_copy(update={"race_group": "old"}))
+    manager.try_mark_failed(key, "x", attempt=1)
+    assert await manager.enqueue_download(DownloadJob(
+        job_id="p", cache_key=key, link="magnet:?xt=urn:btih:" + "a" * 40, index=2,
+        race_group="new", filename="S01E02.mkv", video_size=200,
+        enqueued_at=_time.time(), available_at=_time.time(),
+    )) is True
+    e = manager.get_entry(key)
+    assert e.qb_owner is None and e.qb_file_index is None and e.qb_rel_path is None and e.qb_raised_priority is False
+    assert e.race_group == "new" and e.source_filename == "S01E02.mkv" and e.source_video_size == 200

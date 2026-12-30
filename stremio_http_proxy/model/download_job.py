@@ -18,4 +18,7 @@ class DownloadJob(BaseModel):
     media_item_id: int | None = None
     enqueued_at: float
     available_at: float
+    race_group: str | None = None
+    filename: str | None = None
+    video_size: int | None = None
     last_error: str | None = None
