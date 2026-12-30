@@ -1,4 +1,5 @@
-from sqlalchemy import BigInteger, Float, ForeignKey, Index, Integer, String, Text
+import sqlalchemy as sa
+from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -11,6 +12,7 @@ class CacheEntry(Base):
         Index("ix_cache_entries_last_accessed_at", "last_accessed_at"),
         Index("ix_cache_entries_infohash_cache_index", "infohash", "cache_index", unique=True),
         Index("ix_cache_entries_media_item_id", "media_item_id"),
+        Index("ix_cache_entries_race_group", "race_group"),
     )
 
     cache_key: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -45,3 +47,10 @@ class CacheEntry(Base):
     claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     processing_expires_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    qb_file_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    qb_rel_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    qb_owner: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    qb_raised_priority: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa.false())
+    race_group: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_filename: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_video_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

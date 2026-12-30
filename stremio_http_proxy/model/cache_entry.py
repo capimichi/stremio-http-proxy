@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
+from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 
 
 class CacheEntry(BaseModel):
@@ -35,3 +36,10 @@ class CacheEntry(BaseModel):
     processing_expires_at: float | None = None
     last_error: str | None = None
     media_item_id: int | None = None
+    qb_file_index: int | None = None
+    qb_rel_path: str | None = None
+    qb_owner: QbittorrentOwnershipEnum | None = None
+    qb_raised_priority: bool = False
+    race_group: str | None = None
+    source_filename: str | None = None
+    source_video_size: int | None = None

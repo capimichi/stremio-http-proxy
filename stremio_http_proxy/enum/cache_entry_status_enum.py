@@ -9,4 +9,5 @@ class CacheEntryStatusEnum(StrEnum):
     READY = "ready"
     FAILED = "failed"
     DELETED = "deleted"
+    CANCELLED = "cancelled"
 

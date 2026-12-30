@@ -522,3 +522,41 @@ def test_summarize_entries_by_media(tmp_path):
     summary = manager.summarize_entries_by_media()
 
     assert summary[media.id] == {"ready": 2, "downloading": 1, "cached_episodes": 1}
+
+
+def test_qbittorrent_state_enum_mapping():
+    from stremio_http_proxy.enum.qbittorrent_state_enum import QbittorrentStateEnum as S
+    assert S.from_state("stoppedDL").is_stopped()
+    assert S.from_state("pausedDL").is_stopped()
+    assert S.from_state("pausedUP").is_seeding()       # legacy paused-seeding
+    assert S.from_state("stalledUP").is_seeding()
+    assert S.from_state("metaDL").is_meta_pending()
+    assert S.from_state("queuedDL").is_healthy_waiting()
+    assert S.from_state("checkingResumeData").is_healthy_waiting()
+    assert S.from_state("moving").is_moving()
+    assert S.from_state("stalledDL").is_downloading_activity()
+    assert S.from_state("downloading").is_downloading_activity()
+    assert S.from_state("weird").is_healthy_waiting() is False
+    assert S.from_state("weird").is_downloading_activity() is True   # UNKNOWN counts as download activity -> can stall
+    assert S.from_state("error").is_error()
+    assert S.from_state("missingFiles").is_error()
+    assert S.from_state("stoppedDL").is_healthy_waiting() is False
+
+
+def test_cache_manager_persists_qbittorrent_mapping_fields(tmp_path):
+    from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("abcdef1234567890abcdef1234567890abcdef12", 1)
+    manager.mark_downloading(key)
+    entry = manager.get_entry(key)
+    manager._write_entry(key, entry.model_copy(update={
+        "qb_file_index": 3, "qb_rel_path": "Show/S01E01.mkv",
+        "qb_owner": QbittorrentOwnershipEnum.OWNED, "qb_raised_priority": True,
+        "race_group": "tt123:1:1", "source_filename": "S01E01.mkv", "source_video_size": 123,
+    }))
+    stored = manager.get_entry(key)
+    assert stored.qb_file_index == 3 and stored.qb_rel_path == "Show/S01E01.mkv"
+    assert stored.qb_owner == QbittorrentOwnershipEnum.OWNED and stored.qb_raised_priority is True
+    assert stored.race_group == "tt123:1:1" and stored.source_filename == "S01E01.mkv"
+    assert stored.source_video_size == 123
+    assert CacheEntryStatusEnum.CANCELLED == "cancelled"

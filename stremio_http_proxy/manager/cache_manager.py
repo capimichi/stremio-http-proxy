@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
+from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 from stremio_http_proxy.entity.cache_entry import CacheEntry as CacheEntryRecord
 from stremio_http_proxy.entity.media import Media
 from stremio_http_proxy.entity.media_item import MediaItem
@@ -759,6 +760,13 @@ class CacheManager:
             claimed_by=record.claimed_by,
             processing_expires_at=record.processing_expires_at,
             last_error=record.last_error,
+            qb_file_index=record.qb_file_index,
+            qb_rel_path=record.qb_rel_path,
+            qb_owner=QbittorrentOwnershipEnum(record.qb_owner) if record.qb_owner else None,
+            qb_raised_priority=bool(record.qb_raised_priority),
+            race_group=record.race_group,
+            source_filename=record.source_filename,
+            source_video_size=record.source_video_size,
         )
 
     def _update_record(self, record: CacheEntryRecord, entry: CacheEntryModel) -> None:
@@ -789,6 +797,13 @@ class CacheManager:
         record.claimed_by = entry.claimed_by
         record.processing_expires_at = entry.processing_expires_at
         record.last_error = entry.last_error
+        record.qb_file_index = entry.qb_file_index
+        record.qb_rel_path = entry.qb_rel_path
+        record.qb_owner = entry.qb_owner.value if entry.qb_owner else None
+        record.qb_raised_priority = bool(entry.qb_raised_priority)
+        record.race_group = entry.race_group
+        record.source_filename = entry.source_filename
+        record.source_video_size = entry.source_video_size
 
     def get_ready_entry_by_content(self, infohash: str, content_id: str | None) -> CacheEntryModel | None:
         if not content_id:
