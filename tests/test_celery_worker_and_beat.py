@@ -77,3 +77,23 @@ def test_celery_worker_safety_configuration():
     assert celery_app.conf.task_time_limit == 7200
     assert celery_app.conf.task_soft_time_limit == 7000
     assert celery_app.conf.broker_transport_options.get("visibility_timeout") == 14400
+
+
+def test_qbittorrent_sync_task_registered_in_worker_and_beat(monkeypatch):
+    import importlib
+
+    assert "stremio_http_proxy.task.qbittorrent_sync_task" in celery_app.conf.include
+    assert celery_app.conf.task_routes["stremio_http_proxy.task.qbittorrent_sync_task"]["queue"] == "default"
+
+    monkeypatch.delenv("QBITTORRENT_SYNC_INTERVAL_SECONDS", raising=False)
+    import stremio_http_proxy.beat as beat
+    importlib.reload(beat)
+    assert beat.celery_app.conf.beat_schedule["qbittorrent_sync"]["schedule"] == 30.0
+
+    monkeypatch.setenv("QBITTORRENT_SYNC_INTERVAL_SECONDS", "45")
+    importlib.reload(beat)
+    assert beat.celery_app.conf.beat_schedule["qbittorrent_sync"]["schedule"] == 45.0
+
+    monkeypatch.setenv("QBITTORRENT_SYNC_INTERVAL_SECONDS", "")
+    importlib.reload(beat)
+    assert beat.celery_app.conf.beat_schedule["qbittorrent_sync"]["schedule"] == 30.0

@@ -25,6 +25,7 @@ celery_app = Celery(
         "stremio_http_proxy.task.fetch_next_episode_task",
         "stremio_http_proxy.task.enrich_media_metadata_task",
         "stremio_http_proxy.task.cleanup_cache_task",
+        "stremio_http_proxy.task.qbittorrent_sync_task",
     ],
 )
 
@@ -49,6 +50,7 @@ celery_app.conf.update(
         "stremio_http_proxy.task.fetch_next_episode_task": {"queue": "default"},
         "stremio_http_proxy.task.enrich_media_metadata_task": {"queue": "default"},
         "stremio_http_proxy.task.cleanup_cache_task": {"queue": "default"},
+        "stremio_http_proxy.task.qbittorrent_sync_task": {"queue": "default"},
     },
 )
 

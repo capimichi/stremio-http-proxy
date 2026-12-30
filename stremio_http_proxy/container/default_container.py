@@ -4,6 +4,7 @@ import os
 from dotenv import load_dotenv
 from injector import Injector
 
+from stremio_http_proxy.client.qbittorrent_client import QbittorrentClient
 from stremio_http_proxy.client.tmdb_client import TMDBClient
 from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.client.upstream_client import UpstreamClient
@@ -44,6 +45,8 @@ from stremio_http_proxy.task.fetch_next_episode_task import FetchNextEpisodeTask
 from stremio_http_proxy.task.optimize_media_task import OptimizeMediaTask
 from stremio_http_proxy.task.download_media_task import DownloadMediaTask
 from stremio_http_proxy.task.cleanup_cache_task import CleanupCacheTask
+from stremio_http_proxy.task.qbittorrent_sync_task import QbittorrentSyncTask
+from stremio_http_proxy.service.torrent_download_service import TorrentDownloadService
 from stremio_http_proxy.controller.playback_controller import PlaybackController
 
 
@@ -122,6 +125,20 @@ class DefaultContainer:
         self.celery_task_time_limit = int(os.environ.get("CELERY_TASK_TIME_LIMIT", "7200"))
         self.celery_task_soft_time_limit = int(os.environ.get("CELERY_TASK_SOFT_TIME_LIMIT", "7000"))
         self.celery_visibility_timeout = int(os.environ.get("CELERY_VISIBILITY_TIMEOUT", "14400"))
+        self.qbittorrent_url = os.environ.get("QBITTORRENT_URL", "").strip()
+        self.qbittorrent_username = os.environ.get("QBITTORRENT_USERNAME", "")
+        self.qbittorrent_password = os.environ.get("QBITTORRENT_PASSWORD", "")
+        self.qbittorrent_timeout_seconds = int(os.environ.get("QBITTORRENT_TIMEOUT_SECONDS", "15"))
+        self.qbittorrent_category = os.environ.get("QBITTORRENT_CATEGORY", "stremio-proxy")
+        self.qbittorrent_save_path = os.environ.get("QBITTORRENT_SAVE_PATH", "/downloads/stremio-proxy")
+        self.qbittorrent_downloads_path = os.environ.get("QBITTORRENT_DOWNLOADS_PATH", "/downloads")
+        self.cache_hardlink_base = os.environ.get("CACHE_HARDLINK_BASE") or None
+        self.qbittorrent_sync_interval_seconds = int(os.environ.get("QBITTORRENT_SYNC_INTERVAL_SECONDS", "30"))
+        self.qbittorrent_stall_seconds = int(os.environ.get("QBITTORRENT_STALL_SECONDS", "600"))
+        self.qbittorrent_metadata_timeout_seconds = int(os.environ.get("QBITTORRENT_METADATA_TIMEOUT_SECONDS", "300"))
+        self.qbittorrent_metadata_wait_seconds = int(os.environ.get("QBITTORRENT_METADATA_WAIT_SECONDS", "5"))
+        self.qbittorrent_orphan_grace_seconds = int(os.environ.get("QBITTORRENT_ORPHAN_GRACE_SECONDS", "600"))
+        self.torrent_race_candidates = int(os.environ.get("TORRENT_RACE_CANDIDATES", "2"))
         if not self.app_secret or not self.app_secret.strip():
             raise ValueError("APP_SECRET environment variable is required")
 
@@ -219,6 +236,30 @@ class DefaultContainer:
             delay_seconds=self.prefetch_delay_seconds,
             file_resolver_service=file_resolver_service,
             redis_cache_manager=redis_cache_manager,
+            race_candidates=self.torrent_race_candidates,
+        )
+        qbittorrent_client = QbittorrentClient(
+            self.qbittorrent_url,
+            self.qbittorrent_username,
+            self.qbittorrent_password,
+            timeout_seconds=self.qbittorrent_timeout_seconds,
+        )
+        torrent_download_service = TorrentDownloadService(
+            qbittorrent_client,
+            cache_manager,
+            logger_factory,
+            torrserver_client=torrserver_client,
+            redis_cache_manager=redis_cache_manager,
+            category=self.qbittorrent_category,
+            save_path=self.qbittorrent_save_path,
+            downloads_path=self.qbittorrent_downloads_path,
+            hardlink_base=self.cache_hardlink_base,
+            stall_seconds=self.qbittorrent_stall_seconds,
+            metadata_timeout_seconds=self.qbittorrent_metadata_timeout_seconds,
+            metadata_wait_seconds=self.qbittorrent_metadata_wait_seconds,
+            orphan_grace_seconds=self.qbittorrent_orphan_grace_seconds,
+            race_target=self.prefetch_target_completed_per_episode,
+            next_episode_prefetch_service=next_episode_prefetch_service,
         )
 
         task_registry = TaskRegistry()
@@ -248,6 +289,11 @@ class DefaultContainer:
             redis_cache_manager=redis_cache_manager,
         )
         cleanup_cache_task = CleanupCacheTask(cache_manager)
+        qbittorrent_sync_task = QbittorrentSyncTask(
+            torrent_download_service,
+            redis_cache_manager=redis_cache_manager,
+            interval_seconds=self.qbittorrent_sync_interval_seconds,
+        )
 
         task_registry.register(fetch_next_episode_task)
         task_registry.register(fetch_media_task)
@@ -255,6 +301,7 @@ class DefaultContainer:
         task_registry.register(enrich_media_metadata_task)
         task_registry.register(download_media_task)
         task_registry.register(cleanup_cache_task)
+        task_registry.register(qbittorrent_sync_task)
         jinja_manager = JinjaManager(self.template_dir)
         dashboard_service = DashboardService(cache_manager, self.public_base_url, media_repository=media_repository, media_item_repository=media_item_repository)
         playback_history_repository = PlaybackHistoryRepository(db_manager)
@@ -306,6 +353,9 @@ class DefaultContainer:
         self.injector.binder.bind(ContentBrowserService, to=content_browser_service)
         self.injector.binder.bind(DownloadMediaTask, to=download_media_task)
         self.injector.binder.bind(CleanupCacheTask, to=cleanup_cache_task)
+        self.injector.binder.bind(QbittorrentSyncTask, to=qbittorrent_sync_task)
+        self.injector.binder.bind(TorrentDownloadService, to=torrent_download_service)
+        self.injector.binder.bind(QbittorrentClient, to=qbittorrent_client)
         self.injector.binder.bind(OptimizeMediaTask, to=optimize_media_task)
         self.injector.binder.bind(FetchMediaTask, to=fetch_media_task)
         self.injector.binder.bind(FetchNextEpisodeTask, to=fetch_next_episode_task)

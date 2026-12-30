@@ -189,3 +189,40 @@ def test_default_container_loads_celery_timeout_env_vars(monkeypatch):
 
 
 
+
+
+def test_default_container_loads_qbittorrent_env_vars(monkeypatch):
+    DefaultContainer.instance = None
+    monkeypatch.setattr("stremio_http_proxy.container.default_container.load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("APP_SECRET", "test-secret")
+    for key in (
+        "QBITTORRENT_URL", "CACHE_HARDLINK_BASE", "QBITTORRENT_SYNC_INTERVAL_SECONDS",
+        "TORRENT_RACE_CANDIDATES", "QBITTORRENT_STALL_SECONDS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    container = DefaultContainer()
+    assert container.qbittorrent_url == ""
+    assert container.qbittorrent_category == "stremio-proxy"
+    assert container.qbittorrent_save_path == "/downloads/stremio-proxy"
+    assert container.qbittorrent_downloads_path == "/downloads"
+    assert container.cache_hardlink_base is None
+    assert container.qbittorrent_sync_interval_seconds == 30
+    assert container.torrent_race_candidates == 2
+
+    DefaultContainer.instance = None
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "pw")
+    monkeypatch.setenv("QBITTORRENT_DOWNLOADS_PATH", "/mnt/wd/downloads")
+    monkeypatch.setenv("CACHE_HARDLINK_BASE", "/mnt/wd/stremio_http_proxy/var/cache")
+    monkeypatch.setenv("QBITTORRENT_SYNC_INTERVAL_SECONDS", "60")
+    monkeypatch.setenv("TORRENT_RACE_CANDIDATES", "3")
+    monkeypatch.setenv("QBITTORRENT_STALL_SECONDS", "900")
+    container = DefaultContainer()
+    assert container.qbittorrent_url == "http://qbittorrent:8080"
+    assert container.qbittorrent_downloads_path == "/mnt/wd/downloads"
+    assert container.cache_hardlink_base == "/mnt/wd/stremio_http_proxy/var/cache"
+    assert container.qbittorrent_sync_interval_seconds == 60
+    assert container.torrent_race_candidates == 3
+    assert container.qbittorrent_stall_seconds == 900

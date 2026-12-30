@@ -26,6 +26,7 @@ class NextEpisodePrefetchService:
         delay_seconds: int = 120,
         file_resolver_service: FileResolverService | None = None,
         redis_cache_manager: RedisCacheManager | None = None,
+        race_candidates: int = 1,
     ):
         self.upstream_client = upstream_client
         self.stream_rewrite_service = stream_rewrite_service
@@ -36,6 +37,7 @@ class NextEpisodePrefetchService:
         self.delay_seconds = delay_seconds
         self.file_resolver_service = file_resolver_service
         self.redis_cache_manager = redis_cache_manager
+        self.race_candidates = max(1, race_candidates)
 
     def schedule_prefetch(
         self,
@@ -136,6 +138,7 @@ class NextEpisodePrefetchService:
             active_or_ready = 0
 
         needed = max(1, self.target_completed_per_episode - active_or_ready)
+        limit = max(needed, self.race_candidates)
 
         if stream_payload is None:
             try:
@@ -179,9 +182,12 @@ class NextEpisodePrefetchService:
                 trigger="next_episode_prefetch",
                 content_type=content_type,
                 content_id=content_id,
+                race_group=content_id,
+                filename=candidate.get("filename"),
+                video_size=candidate.get("video_size"),
             )
             enqueued_count += 1
-            if enqueued_count >= needed:
+            if enqueued_count >= limit:
                 break
 
         return enqueued_count > 0
