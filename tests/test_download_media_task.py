@@ -144,9 +144,8 @@ async def test_download_media_task_download_hls_drains_stderr_and_uses_process_g
 
 
 @pytest.mark.asyncio
-async def test_download_media_task_handles_torrent_and_triggers_optimize(fake_logger_factory):
+async def test_download_media_task_torrent_delegates_to_service(fake_logger_factory):
     torrserver_client = MagicMock()
-    torrserver_client.build_download_url.return_value = "http://torrserver:8090/stream?link=magnet..."
     cache_manager = MagicMock()
     cache_manager.is_ready.return_value = False
     entry = CacheEntry(
@@ -161,16 +160,68 @@ async def test_download_media_task_handles_torrent_and_triggers_optimize(fake_lo
         tmp_path="/tmp/test.tmp",
     )
     cache_manager.get_entry.return_value = entry
-    cache_manager.finalize_download.return_value = 52428800
+    cache_manager.try_mark_downloading.return_value = entry
+    service = MagicMock()
+    service.submit = AsyncMock(return_value=True)
 
-    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory)
-    task._download_http = AsyncMock()
+    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory, torrent_download_service=service)
+    result = await task.execute("hash123:1")
 
-    with patch("stremio_http_proxy.task.optimize_media_task.optimize_media_task.apply_async") as mock_opt:
-        result = await task.execute("hash123:1")
-        assert result is True
-        cache_manager.mark_optimizing.assert_called_once_with("hash123:1", 52428800)
-        mock_opt.assert_called_once_with(args=["hash123:1"], queue="transcode")
+    assert result is True
+    service.submit.assert_awaited_once_with("hash123:1")
+    cache_manager.try_mark_downloading.assert_called_once_with("hash123:1", attempt=1)
+    cache_manager.finalize_download.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_media_task_aborts_when_cancelled(fake_logger_factory):
+    torrserver_client = MagicMock()
+    cache_manager = MagicMock()
+    cache_manager.is_ready.return_value = False
+    entry = CacheEntry(
+        cache_key="hash123:1",
+        infohash="hash123",
+        cache_index=1,
+        source_link="magnet:?xt=urn:btih:hash123",
+        file_path="/tmp/test",
+        tmp_path="/tmp/test.tmp",
+    )
+    cache_manager.get_entry.return_value = entry
+    cache_manager.try_mark_downloading.return_value = None
+    service = MagicMock()
+    service.submit = AsyncMock(return_value=True)
+
+    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory, torrent_download_service=service)
+    result = await task.execute("hash123:1")
+
+    assert result is True
+    service.submit.assert_not_awaited()
+    cache_manager.finalize_download.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_media_task_torrent_failure_marks_failed(fake_logger_factory):
+    torrserver_client = MagicMock()
+    cache_manager = MagicMock()
+    cache_manager.is_ready.return_value = False
+    entry = CacheEntry(
+        cache_key="hash123:1",
+        infohash="hash123",
+        cache_index=1,
+        source_link="magnet:?xt=urn:btih:hash123",
+        file_path="/tmp/test",
+        tmp_path="/tmp/test.tmp",
+    )
+    cache_manager.get_entry.return_value = entry
+    cache_manager.try_mark_downloading.return_value = entry
+    service = MagicMock()
+    service.submit = AsyncMock(side_effect=RuntimeError("swarm dead"))
+
+    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory, torrent_download_service=service)
+    with pytest.raises(RuntimeError, match="swarm dead"):
+        await task.execute("hash123:1")
+
+    cache_manager.try_mark_failed.assert_called_once_with("hash123:1", "swarm dead", attempt=1)
 
 
 @pytest.mark.asyncio
@@ -194,18 +245,20 @@ async def test_download_media_task_cascades_on_prefetch_failure(fake_logger_fact
     cache_manager.get_entry.return_value = entry
     mock_prefetch_service = AsyncMock()
 
+    service = MagicMock()
+    service.submit = AsyncMock(side_effect=RuntimeError("swarm dead"))
     task = DownloadMediaTask(
         torrserver_client,
         cache_manager,
         fake_logger_factory,
         next_episode_prefetch_service=mock_prefetch_service,
+        torrent_download_service=service,
     )
-    task._download_torrent = AsyncMock(side_effect=RuntimeError("swarm dead"))
 
     with pytest.raises(RuntimeError):
         await task.execute("hash123:1")
 
-    cache_manager.mark_failed.assert_called_once()
+    cache_manager.try_mark_failed.assert_called_once()
     mock_prefetch_service.on_download_failed.assert_awaited_once_with("series", "tt123:1:2", "tv")
 
 
@@ -230,18 +283,20 @@ async def test_download_media_task_cascades_on_playback_failure(fake_logger_fact
     cache_manager.get_entry.return_value = entry
     mock_prefetch_service = AsyncMock()
 
+    service = MagicMock()
+    service.submit = AsyncMock(side_effect=RuntimeError("timeout reading torrent"))
     task = DownloadMediaTask(
         torrserver_client,
         cache_manager,
         fake_logger_factory,
         next_episode_prefetch_service=mock_prefetch_service,
+        torrent_download_service=service,
     )
-    task._download_torrent = AsyncMock(side_effect=RuntimeError("timeout reading torrent"))
 
     with pytest.raises(RuntimeError):
         await task.execute("hash456:1")
 
-    cache_manager.mark_failed.assert_called_once()
+    cache_manager.try_mark_failed.assert_called_once()
     mock_prefetch_service.on_download_failed.assert_awaited_once_with("series", "tt456:2:1", "tv")
 
 
@@ -286,19 +341,21 @@ async def test_download_media_task_skips_duplicate_when_lock_already_held(fake_l
         file_path="/tmp/test",
         tmp_path="/tmp/test.tmp",
     )
+    service = MagicMock()
+    service.submit = AsyncMock()
     task = DownloadMediaTask(
         torrserver_client,
         cache_manager,
         fake_logger_factory,
         redis_cache_manager=FakeRedisLock(acquired=False),
+        torrent_download_service=service,
     )
-    task._download_torrent = AsyncMock()
 
     result = await task.execute("hash123:1")
 
     assert result is True
-    task._download_torrent.assert_not_called()
-    cache_manager.mark_downloading.assert_not_called()
+    service.submit.assert_not_awaited()
+    cache_manager.try_mark_downloading.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -315,14 +372,15 @@ async def test_download_media_task_skips_when_entry_is_optimizing(fake_logger_fa
         file_path="/tmp/test",
         tmp_path="/tmp/test.tmp",
     )
-    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory)
-    task._download_torrent = AsyncMock()
+    service = MagicMock()
+    service.submit = AsyncMock()
+    task = DownloadMediaTask(torrserver_client, cache_manager, fake_logger_factory, torrent_download_service=service)
 
     result = await task.execute("hash123:1")
 
     assert result is True
-    task._download_torrent.assert_not_called()
-    cache_manager.mark_downloading.assert_not_called()
+    service.submit.assert_not_awaited()
+    cache_manager.try_mark_downloading.assert_not_called()
 
 
 @pytest.mark.asyncio

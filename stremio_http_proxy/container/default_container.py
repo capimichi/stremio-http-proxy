@@ -287,6 +287,7 @@ class DefaultContainer:
             progress_log_interval_seconds=self.download_progress_log_interval_seconds,
             next_episode_prefetch_service=next_episode_prefetch_service,
             redis_cache_manager=redis_cache_manager,
+            torrent_download_service=torrent_download_service,
         )
         cleanup_cache_task = CleanupCacheTask(cache_manager)
         qbittorrent_sync_task = QbittorrentSyncTask(

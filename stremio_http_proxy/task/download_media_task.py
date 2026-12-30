@@ -16,6 +16,7 @@ from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
+from stremio_http_proxy.service.torrent_download_service import TorrentDownloadService
 from stremio_http_proxy.task.abstract_task import AbstractTask
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ class DownloadMediaTask(AbstractTask):
         progress_log_interval_seconds: int = 5,
         next_episode_prefetch_service: Any = None,
         redis_cache_manager: RedisCacheManager | None = None,
+        torrent_download_service: TorrentDownloadService | None = None,
     ):
         self.torrserver_client = torrserver_client
         self.cache_manager = cache_manager
@@ -54,6 +56,7 @@ class DownloadMediaTask(AbstractTask):
         self.progress_log_interval_seconds = progress_log_interval_seconds
         self.next_episode_prefetch_service = next_episode_prefetch_service
         self.redis_cache_manager = redis_cache_manager
+        self.torrent_download_service = torrent_download_service
 
     def run(self, *args: Any, **kwargs: Any) -> bool:
         cache_key = args[0] if args else kwargs.get("cache_key")
@@ -106,7 +109,9 @@ class DownloadMediaTask(AbstractTask):
 
         link = entry.source_link
         attempt = (entry.attempt or 0) + 1
-        self.cache_manager.mark_downloading(cache_key, attempt=attempt)
+        if self.cache_manager.try_mark_downloading(cache_key, attempt=attempt) is None:
+            self.logger.info("Cache entry %s no longer downloadable (cancelled/ready), skipping", cache_key)
+            return True
         self.logger.info("Starting download for %s (attempt %d): %s", cache_key, attempt, link)
 
         try:
@@ -116,7 +121,9 @@ class DownloadMediaTask(AbstractTask):
             elif link.startswith(("http://", "https://")):
                 await self._download_http(cache_key, link)
             else:
-                await self._download_torrent(cache_key, entry)
+                if self.torrent_download_service is None:
+                    raise RuntimeError("torrent download service not configured")
+                return await self.torrent_download_service.submit(cache_key)
 
             size_bytes = self.cache_manager.finalize_download(cache_key)
             self._on_download_completed(cache_key, size_bytes)
@@ -124,7 +131,7 @@ class DownloadMediaTask(AbstractTask):
         except Exception as exc:
             self.logger.exception("Download failed for %s: %s", cache_key, exc)
             self.cache_manager.cleanup_partial(cache_key)
-            self.cache_manager.mark_failed(cache_key, str(exc), attempt)
+            self.cache_manager.try_mark_failed(cache_key, str(exc), attempt=attempt)
             if self.next_episode_prefetch_service and getattr(entry, "content_id", None):
                 try:
                     await self.next_episode_prefetch_service.on_download_failed(
@@ -337,16 +344,6 @@ class DownloadMediaTask(AbstractTask):
             100.0,
             downloaded_bytes / max(time.time() - started_at, 0.001),
         )
-
-    async def _download_torrent(self, cache_key: str, entry: Any) -> None:
-        download_url = self.torrserver_client.build_download_url(
-            link=entry.source_link,
-            title=entry.title,
-            poster=entry.poster,
-            category=entry.category,
-            index=entry.cache_index,
-        )
-        await self._download_http(cache_key, download_url, auth=self.torrserver_client.auth)
 
     def _on_download_completed(self, cache_key: str, size_bytes: int) -> None:
         self.cache_manager.mark_optimizing(cache_key, size_bytes)
