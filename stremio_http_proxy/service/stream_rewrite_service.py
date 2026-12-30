@@ -1,4 +1,4 @@
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 import os
 
 from injector import inject
@@ -6,6 +6,10 @@ from injector import inject
 from stremio_http_proxy.enum.optimize_media_target_enum import OptimizeMediaTargetEnum
 from stremio_http_proxy.helper.format_helper import format_bytes
 from stremio_http_proxy.helper.hash_helper import extract_infohash, normalize_infohash
+from stremio_http_proxy.helper.stream_payload_helper import (
+    extract_torrent_link as helper_extract_torrent_link,
+    has_playable_target as helper_has_playable_target,
+)
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.service.torrent_health_service import TorrentHealthService
 
@@ -385,49 +389,10 @@ class StreamRewriteService:
         return candidates
 
     def _has_playable_target(self, stream: dict) -> bool:
-        if self._extract_torrent_link(stream):
-            return True
-        # externalUrl alone is a link to open in a browser, not a playable
-        # stream: upstream addons use it for donation/ads placeholder cards.
-        for key in ("url", "ytId"):
-            value = stream.get(key)
-            if isinstance(value, str) and value.strip():
-                return True
-        return False
+        return helper_has_playable_target(stream)
 
     def _extract_torrent_link(self, stream: dict) -> str | None:
-        candidates = [
-            stream.get("magnetUrl"),
-            stream.get("magnet"),
-            stream.get("infoHash"),
-            stream.get("externalUrl"),
-            stream.get("url"),
-        ]
-        behavior_hints = stream.get("behaviorHints")
-        if isinstance(behavior_hints, dict):
-            candidates.append(behavior_hints.get("magnet"))
-            proxy_headers = behavior_hints.get("proxyHeaders")
-            if isinstance(proxy_headers, dict):
-                request_headers = proxy_headers.get("request")
-                if isinstance(request_headers, dict):
-                    candidates.append(request_headers.get("x-infohash"))
-
-        for candidate in candidates:
-            if isinstance(candidate, str):
-                candidate = candidate.strip()
-                if candidate.startswith("magnet:"):
-                    return candidate
-                if self._is_torrent_url(candidate):
-                    return candidate
-            infohash = extract_infohash(candidate)
-            if infohash:
-                return infohash
-        return None
-
-    def _is_torrent_url(self, value: str) -> bool:
-        if not value.startswith(("http://", "https://")):
-            return False
-        return urlparse(value).path.endswith(".torrent")
+        return helper_extract_torrent_link(stream)
 
     def _extract_title(self, stream: dict) -> str | None:
         parts = []

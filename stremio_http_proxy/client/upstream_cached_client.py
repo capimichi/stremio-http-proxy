@@ -1,8 +1,10 @@
+import logging
 from urllib.parse import urlencode
 
 from injector import inject
 
 from stremio_http_proxy.client.upstream_client import UpstreamClient
+from stremio_http_proxy.helper.stream_payload_helper import is_cacheable_stream_payload
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 
 
@@ -18,6 +20,7 @@ class UpstreamCachedClient(UpstreamClient):
         super().__init__(base_url=base_url, timeout_seconds=timeout_seconds)
         self.cache_manager = cache_manager
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.logger = logging.getLogger(__name__)
 
     def _should_cache(self, path: str) -> bool:
         return path.startswith("/stream/")
@@ -41,6 +44,13 @@ class UpstreamCachedClient(UpstreamClient):
         payload = await super().get_json(path, query_params=query_params)
 
         if should_cache and cache_key is not None and isinstance(payload, dict):
-            await self.cache_manager.set(cache_key, payload, ttl_seconds=self.cache_ttl_seconds)
+            if is_cacheable_stream_payload(payload):
+                await self.cache_manager.set(cache_key, payload, ttl_seconds=self.cache_ttl_seconds)
+            else:
+                self.logger.warning(
+                    "Not caching upstream payload %s: %d stream(s), no playable target",
+                    cache_key,
+                    len(payload.get("streams") or []),
+                )
 
         return payload
