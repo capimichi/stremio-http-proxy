@@ -366,3 +366,27 @@ def test_playback_controller_skips_add_when_torrent_already_loaded(tmp_path):
     assert controller.torrserver_client.preloaded == [
         ("magnet:?xt=urn:btih:abc", "demo", None, "movie", 18)
     ]
+
+
+def test_playback_does_not_pass_race_group(tmp_path):
+    controller = build_controller(tmp_path)
+
+    async def main():
+        await controller.play(
+            link="magnet:?xt=urn:btih:abc",
+            title="demo",
+            category="movie",
+            index=18,
+            filename="Movie.mkv",
+            video_size=456,
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    asyncio.run(main())
+
+    assert len(controller.download_queue_service.calls) == 1
+    _, kwargs = controller.download_queue_service.calls[0]
+    assert "race_group" not in kwargs
+    assert kwargs["filename"] == "Movie.mkv"
+    assert kwargs["video_size"] == 456

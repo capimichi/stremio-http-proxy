@@ -429,3 +429,54 @@ def test_prefetch_releases_lock_on_error():
         asyncio.run(service.enqueue_candidate_for_content("series", "tt123:1:2", "tv"))
 
     assert locks.deleted == ["prefetch:lock:tt123:1:2"]
+
+
+class HintedStreamsUpstreamClient:
+    async def get_json(self, path: str, query_params=None) -> dict:
+        assert path == "/stream/series/tt123:1:2.json"
+        return {
+            "streams": [
+                {
+                    "title": "hint one",
+                    "magnet": "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                    "behaviorHints": {"filename": "S01E02.mkv", "videoSize": 123},
+                },
+                {"title": "plain two", "magnet": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"},
+                {"title": "plain three", "magnet": "magnet:?xt=urn:btih:3333333333333333333333333333333333333333"},
+                {"title": "plain four", "magnet": "magnet:?xt=urn:btih:4444444444444444444444444444444444444444"},
+            ]
+        }
+
+
+def test_prefetch_races_configured_candidates_and_sets_race_group():
+    queue = FakeDownloadQueueService()
+    service = NextEpisodePrefetchService(
+        HintedStreamsUpstreamClient(),
+        StreamRewriteService("http://localhost:8691", FakeCacheManager()),
+        queue,
+        target_completed_per_episode=1,
+        race_candidates=2,
+    )
+
+    asyncio.run(service.enqueue_next_episode("series", "tt123:1:1", "tv"))
+
+    assert len(queue.calls) == 2
+    assert all(call["race_group"] == "tt123:1:2" for call in queue.calls)
+    assert queue.calls[0]["filename"] == "S01E02.mkv"
+    assert queue.calls[0]["video_size"] == 123
+    assert queue.calls[1]["filename"] is None and queue.calls[1]["video_size"] is None
+
+
+def test_prefetch_race_candidates_never_below_needed():
+    queue = FakeDownloadQueueService()
+    service = NextEpisodePrefetchService(
+        HintedStreamsUpstreamClient(),
+        StreamRewriteService("http://localhost:8691", FakeCacheManager()),
+        queue,
+        target_completed_per_episode=3,
+        race_candidates=2,
+    )
+
+    asyncio.run(service.enqueue_next_episode("series", "tt123:1:1", "tv"))
+
+    assert len(queue.calls) == 3
