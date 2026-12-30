@@ -560,3 +560,145 @@ def test_cache_manager_persists_qbittorrent_mapping_fields(tmp_path):
     assert stored.race_group == "tt123:1:1" and stored.source_filename == "S01E01.mkv"
     assert stored.source_video_size == 123
     assert CacheEntryStatusEnum.CANCELLED == "cancelled"
+
+
+def test_try_mark_cancelled_is_conditional(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("a" * 40, 1)
+    assert manager.try_mark_cancelled(key, "race_lost") is False   # MISSING not allowed
+    manager.mark_downloading(key, attempt=1)
+    assert manager.try_mark_cancelled(key, "race_lost") is True
+    assert manager.get_entry(key).status == CacheEntryStatusEnum.CANCELLED
+    assert manager.try_mark_cancelled(key, "race_lost") is False   # already cancelled
+    assert manager.try_mark_downloading(key, attempt=2) is None    # cancelled cannot revive
+    assert manager.try_mark_progress(key, 10, 100, 10.0, 1.0, True) is False
+    assert manager.is_candidate_attempted(key) is False
+
+
+def test_try_mark_progress_advance_clock_flag(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("b" * 40, 1)
+    manager.mark_downloading(key, attempt=1)
+    manager.try_mark_progress(key, 100, 1000, 10.0, 50.0, advance_clock=False)
+    first = manager.get_entry(key).last_progress_at
+    import time; time.sleep(0.01)
+    manager.try_mark_progress(key, 100, 1000, 10.0, 0.0, advance_clock=False)
+    assert manager.get_entry(key).last_progress_at == first
+    manager.try_mark_progress(key, 200, 1000, 20.0, 50.0, advance_clock=True)
+    assert manager.get_entry(key).last_progress_at > first
+    assert manager.get_entry(key).downloaded_bytes == 200
+
+
+def test_try_mark_downloading_only_from_allowed(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("c" * 40, 1)
+    assert manager.try_mark_downloading(key, attempt=1) is not None   # MISSING -> DOWNLOADING
+    assert manager.try_mark_downloading(key, attempt=2) is not None   # DOWNLOADING re-mark allowed
+    manager.mark_ready(key, 20 * 1024 * 1024)
+    assert manager.try_mark_downloading(key, attempt=3) is None       # READY not allowed
+
+
+def test_try_mark_failed_does_not_increment_attempt_and_is_conditional(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("d" * 40, 1)
+    assert manager.try_mark_failed(key, "nope", attempt=1) is False   # MISSING not allowed
+    manager.try_mark_downloading(key, attempt=2)
+    assert manager.try_mark_failed(key, "boom", attempt=2) is True
+    entry = manager.get_entry(key)
+    assert entry.status == CacheEntryStatusEnum.FAILED and entry.attempt == 2
+    assert manager.try_mark_failed(key, "again", attempt=3) is False
+    assert manager.try_mark_optimizing(key, 100) is False
+
+
+def test_try_mark_optimizing_only_from_downloading(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("e" * 40, 1)
+    assert manager.try_mark_optimizing(key, 100) is False
+    manager.try_mark_downloading(key, attempt=1)
+    assert manager.try_mark_optimizing(key, 100) is True
+    entry = manager.get_entry(key)
+    assert entry.status == CacheEntryStatusEnum.OPTIMIZING and entry.size_bytes == 100
+    assert manager.try_mark_optimizing(key, 100) is False
+
+
+def test_set_qb_mapping_and_race_group_and_active_by_infohash(tmp_path):
+    from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
+    manager = build_manager(tmp_path)
+    k1 = manager.build_cache_key_from_parts("a" * 40, 1)
+    k2 = manager.build_cache_key_from_parts("a" * 40, 2)
+    for key in (k1, k2):
+        manager.mark_downloading(key)
+        manager._write_entry(key, manager.get_entry(key).model_copy(update={"race_group": "tt9:1:1"}))
+    assert manager.try_set_qb_mapping(k1, 2, "Show/S01E01.mkv", QbittorrentOwnershipEnum.OWNED, True) is True
+    e1 = manager.get_entry(k1)
+    assert (e1.qb_file_index, e1.qb_rel_path, e1.qb_owner, e1.qb_raised_priority) == (2, "Show/S01E01.mkv", QbittorrentOwnershipEnum.OWNED, True)
+    assert {e.cache_key for e in manager.get_entries_by_race_group("tt9:1:1")} == {k1, k2}
+    assert {e.cache_key for e in manager.list_active_entries_by_infohash("a" * 40)} == {k1, k2}
+    assert manager.try_mark_cancelled(k2, "race_lost", allowed=(CacheEntryStatusEnum.DOWNLOADING,)) is True
+    assert {e.cache_key for e in manager.list_active_entries_by_infohash("a" * 40)} == {k1}
+    assert {e.cache_key for e in manager.list_inflight_entries_by_infohash("a" * 40)} == {k1}
+    assert manager.count_ready_or_optimizing_for_race_group("tt9:1:1") == 0
+    manager.mark_optimizing(k1, 123)
+    assert manager.count_ready_or_optimizing_for_race_group("tt9:1:1") == 1
+    assert manager.list_inflight_entries_by_infohash("a" * 40) == []
+    assert {e.cache_key for e in manager.list_active_entries_by_infohash("a" * 40)} == {k1}
+    # mapping cannot be written on a cancelled row
+    assert manager.try_set_qb_mapping(k2, 1, "x", QbittorrentOwnershipEnum.OWNED, False) is False
+
+
+def test_clear_qb_mapping_only_for_terminal_rows(tmp_path):
+    from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("f" * 40, 1)
+    manager.mark_downloading(key)
+    manager.try_set_qb_mapping(key, 1, "a.mkv", QbittorrentOwnershipEnum.OWNED, True)
+    assert manager.clear_qb_mapping(key) is False          # DOWNLOADING untouched
+    assert manager.get_entry(key).qb_owner == QbittorrentOwnershipEnum.OWNED
+    assert manager.try_mark_cancelled(key, "race_lost", allowed=(CacheEntryStatusEnum.DOWNLOADING,)) is True
+    assert manager.clear_qb_mapping(key) is True
+    e = manager.get_entry(key)
+    assert e.qb_owner is None and e.qb_file_index is None and e.qb_rel_path is None and e.qb_raised_priority is False
+    assert manager.clear_qb_mapping(key) is False
+
+
+def test_import_completed_file_hardlinks_without_moving_source(tmp_path):
+    manager = build_manager(tmp_path)
+    key = manager.build_cache_key_from_parts("a" * 40, 1)
+    src = tmp_path / "downloads" / "Sintel" / "Sintel.mp4"
+    src.parent.mkdir(parents=True); src.write_bytes(b"video-bytes")
+    assert manager.import_completed_file(key, str(src)) == 11
+    media = tmp_path / ("a" * 40) / "1.media"
+    assert media.read_bytes() == b"video-bytes" and src.exists()
+    assert media.stat().st_ino == src.stat().st_ino and src.stat().st_nlink == 2
+    media.unlink(); assert src.read_bytes() == b"video-bytes"
+
+
+def test_import_completed_file_hardlink_base_and_failure_cleanup(tmp_path, monkeypatch):
+    manager = build_manager(tmp_path / "appvar")
+    base = tmp_path / "mnt" / "var" / "cache"
+    key = manager.build_cache_key_from_parts("a" * 40, 1)
+    src = tmp_path / "mnt" / "downloads" / "S" / "S.mkv"
+    src.parent.mkdir(parents=True); src.write_bytes(b"x" * 5)
+    assert manager.import_completed_file(key, str(src), hardlink_base=str(base)) == 5
+    imported = base / ("a" * 40) / "1.media"
+    assert imported.read_bytes() == b"x" * 5 and imported.stat().st_ino == src.stat().st_ino
+    assert not (base / ("a" * 40) / "1.media.import").exists()
+    assert not (tmp_path / "appvar" / ("a" * 40) / "1.media").exists()
+
+    import os, shutil
+    real_link = os.link
+    monkeypatch.setattr(os, "link", lambda *a, **k: (_ for _ in ()).throw(OSError("EXDEV")))
+    def boom(source, dst, *a, **k):
+        from pathlib import Path
+        Path(dst).write_bytes(b"partial")
+        raise OSError("disk full")
+    monkeypatch.setattr(shutil, "copy2", boom)
+    with pytest.raises(OSError):
+        manager.import_completed_file(key, str(src), hardlink_base=str(tmp_path / "other"))
+    assert not list((tmp_path / "other").rglob("*.import"))
+    # a failed copy over an existing media file leaves the media file intact
+    existing = base / ("a" * 40) / "1.media"
+    with pytest.raises(OSError):
+        manager.import_completed_file(key, str(src), hardlink_base=str(base))
+    assert existing.read_bytes() == b"x" * 5
+    monkeypatch.setattr(os, "link", real_link)

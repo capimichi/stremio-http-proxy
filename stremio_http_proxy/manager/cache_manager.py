@@ -1,9 +1,10 @@
+import os
 import shutil
 import time
 from pathlib import Path
 
 from injector import inject
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
@@ -548,6 +549,325 @@ class CacheManager:
             tmp_path.unlink(missing_ok=True)
 
         return media_path.stat().st_size if media_path.exists() else 0
+
+    def _row_exists(self, cache_key: str) -> bool:
+        with self.db_manager.session() as session:
+            return session.get(CacheEntryRecord, cache_key) is not None
+
+    def _run_update(self, stmt) -> int:
+        with self.db_manager.session() as session:
+            result = session.execute(stmt)
+            return int(result.rowcount or 0)
+
+    def try_mark_downloading(self, cache_key: str, attempt: int) -> CacheEntryModel | None:
+        infohash, index = self.parse_cache_key(cache_key)
+        now = time.time()
+        media_path = self._media_path(infohash, index)
+        tmp_path = self._tmp_path(infohash, index)
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([
+                    CacheEntryStatusEnum.QUEUED.value,
+                    CacheEntryStatusEnum.FAILED.value,
+                    CacheEntryStatusEnum.MISSING.value,
+                    CacheEntryStatusEnum.DOWNLOADING.value,
+                ]),
+            )
+            .values(
+                status=CacheEntryStatusEnum.DOWNLOADING.value,
+                created_at=func.coalesce(CacheEntryRecord.created_at, now),
+                last_accessed_at=now,
+                downloaded_bytes=0,
+                expected_bytes=None,
+                progress_percent=None,
+                download_speed_bytes_per_second=None,
+                last_progress_at=now,
+                claimed_at=now,
+                processing_expires_at=now + 180,
+                attempt=attempt,
+                last_error=None,
+            )
+        )
+        if self._run_update(stmt) == 0:
+            if self._row_exists(cache_key):
+                return None
+            entry = CacheEntryModel(
+                cache_key=cache_key,
+                infohash=infohash,
+                cache_index=index,
+                file_path=str(media_path),
+                tmp_path=str(tmp_path),
+                status=CacheEntryStatusEnum.DOWNLOADING,
+                created_at=now,
+                last_accessed_at=now,
+                downloaded_bytes=0,
+                last_progress_at=now,
+                claimed_at=now,
+                processing_expires_at=now + 180,
+                attempt=attempt,
+            )
+            try:
+                self._write_entry(cache_key, entry)
+            except IntegrityError:
+                return None
+            return entry
+        return self.get_entry(cache_key)
+
+    def try_mark_cancelled(
+        self,
+        cache_key: str,
+        reason: str,
+        allowed: tuple[CacheEntryStatusEnum, ...] = (
+            CacheEntryStatusEnum.QUEUED,
+            CacheEntryStatusEnum.DOWNLOADING,
+        ),
+    ) -> bool:
+        now = time.time()
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([status.value for status in allowed]),
+            )
+            .values(
+                status=CacheEntryStatusEnum.CANCELLED.value,
+                claimed_at=None,
+                claimed_by=None,
+                processing_expires_at=None,
+                last_error=reason,
+                last_accessed_at=now,
+                last_progress_at=now,
+            )
+        )
+        changed = self._run_update(stmt) > 0
+        if changed:
+            self.logger.info("Cache entry %s cancelled: %s", cache_key, reason)
+        return changed
+
+    def try_mark_progress(
+        self,
+        cache_key: str,
+        downloaded_bytes: int,
+        expected_bytes: int | None,
+        progress_percent: float | None,
+        download_speed_bytes_per_second: float,
+        advance_clock: bool,
+    ) -> bool:
+        now = time.time()
+        values: dict = {
+            "downloaded_bytes": downloaded_bytes,
+            "expected_bytes": expected_bytes,
+            "progress_percent": progress_percent,
+            "download_speed_bytes_per_second": download_speed_bytes_per_second,
+            "last_accessed_at": now,
+        }
+        if advance_clock:
+            values["last_progress_at"] = now
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status == CacheEntryStatusEnum.DOWNLOADING.value,
+            )
+            .values(**values)
+        )
+        return self._run_update(stmt) > 0
+
+    def try_set_qb_mapping(
+        self,
+        cache_key: str,
+        qb_file_index: int | None,
+        qb_rel_path: str | None,
+        qb_owner: QbittorrentOwnershipEnum,
+        qb_raised_priority: bool,
+        allowed: tuple[CacheEntryStatusEnum, ...] = (
+            CacheEntryStatusEnum.QUEUED,
+            CacheEntryStatusEnum.DOWNLOADING,
+        ),
+    ) -> bool:
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([status.value for status in allowed]),
+            )
+            .values(
+                qb_file_index=qb_file_index,
+                qb_rel_path=qb_rel_path,
+                qb_owner=qb_owner.value,
+                qb_raised_priority=bool(qb_raised_priority),
+            )
+        )
+        return self._run_update(stmt) > 0
+
+    def clear_qb_mapping(self, cache_key: str) -> bool:
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([
+                    CacheEntryStatusEnum.CANCELLED.value,
+                    CacheEntryStatusEnum.FAILED.value,
+                ]),
+                (CacheEntryRecord.qb_owner.is_not(None))
+                | (CacheEntryRecord.qb_file_index.is_not(None))
+                | (CacheEntryRecord.qb_rel_path.is_not(None))
+                | (CacheEntryRecord.qb_raised_priority.is_(True)),
+            )
+            .values(
+                qb_file_index=None,
+                qb_rel_path=None,
+                qb_owner=None,
+                qb_raised_priority=False,
+            )
+        )
+        return self._run_update(stmt) > 0
+
+    def try_mark_optimizing(
+        self,
+        cache_key: str,
+        size_bytes: int,
+        allowed: tuple[CacheEntryStatusEnum, ...] = (CacheEntryStatusEnum.DOWNLOADING,),
+    ) -> bool:
+        now = time.time()
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([status.value for status in allowed]),
+            )
+            .values(
+                status=CacheEntryStatusEnum.OPTIMIZING.value,
+                last_accessed_at=now,
+                size_bytes=size_bytes,
+                downloaded_bytes=size_bytes,
+                progress_percent=100.0,
+                download_speed_bytes_per_second=None,
+                last_progress_at=now,
+                claimed_at=None,
+                claimed_by=None,
+                processing_expires_at=now + self.optimizing_lease_seconds,
+                last_error=None,
+            )
+        )
+        return self._run_update(stmt) > 0
+
+    def try_mark_failed(
+        self,
+        cache_key: str,
+        error: str,
+        attempt: int | None = None,
+        allowed: tuple[CacheEntryStatusEnum, ...] = (
+            CacheEntryStatusEnum.QUEUED,
+            CacheEntryStatusEnum.DOWNLOADING,
+        ),
+    ) -> bool:
+        now = time.time()
+        values: dict = {
+            "status": CacheEntryStatusEnum.FAILED.value,
+            "claimed_at": None,
+            "claimed_by": None,
+            "processing_expires_at": None,
+            "last_error": error,
+            "last_accessed_at": now,
+        }
+        if attempt is not None:
+            values["attempt"] = attempt
+        stmt = (
+            update(CacheEntryRecord)
+            .where(
+                CacheEntryRecord.cache_key == cache_key,
+                CacheEntryRecord.status.in_([status.value for status in allowed]),
+            )
+            .values(**values)
+        )
+        changed = self._run_update(stmt) > 0
+        if changed:
+            self.logger.warning("Cache entry %s failed: %s", cache_key, error)
+        return changed
+
+    def _entry_dir_under(self, base: Path, infohash: str) -> Path:
+        base_dir = base.resolve()
+        candidate = (base_dir / infohash).resolve()
+        if candidate == base_dir or not candidate.is_relative_to(base_dir):
+            raise ValueError(f"Invalid cache infohash: {infohash!r}")
+        return candidate
+
+    def import_completed_file(
+        self,
+        cache_key: str,
+        src_path: str,
+        hardlink_base: str | None = None,
+    ) -> int:
+        infohash, index = self.parse_cache_key(cache_key)
+        base = Path(hardlink_base) if hardlink_base else self.base_dir
+        target_dir = self._entry_dir_under(base, infohash)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        media_path = target_dir / f"{index}.media"
+        staging = target_dir / f"{index}.media.import"
+        staging.unlink(missing_ok=True)
+        try:
+            try:
+                os.link(src_path, staging)
+            except OSError:
+                shutil.copy2(src_path, staging)
+            staging.replace(media_path)
+        except BaseException:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return media_path.stat().st_size
+
+    def get_entries_by_race_group(self, race_group: str) -> list[CacheEntryModel]:
+        with self.db_manager.session() as session:
+            records = session.scalars(
+                select(CacheEntryRecord).where(CacheEntryRecord.race_group == race_group)
+            ).all()
+        return [self._to_model(record) for record in records]
+
+    def list_active_entries_by_infohash(self, infohash: str) -> list[CacheEntryModel]:
+        statuses = [
+            CacheEntryStatusEnum.QUEUED.value,
+            CacheEntryStatusEnum.DOWNLOADING.value,
+            CacheEntryStatusEnum.OPTIMIZING.value,
+        ]
+        with self.db_manager.session() as session:
+            records = session.scalars(
+                select(CacheEntryRecord).where(
+                    CacheEntryRecord.infohash == normalize_infohash(infohash),
+                    CacheEntryRecord.status.in_(statuses),
+                )
+            ).all()
+        return [self._to_model(record) for record in records]
+
+    def list_inflight_entries_by_infohash(self, infohash: str) -> list[CacheEntryModel]:
+        statuses = [
+            CacheEntryStatusEnum.QUEUED.value,
+            CacheEntryStatusEnum.DOWNLOADING.value,
+        ]
+        with self.db_manager.session() as session:
+            records = session.scalars(
+                select(CacheEntryRecord).where(
+                    CacheEntryRecord.infohash == normalize_infohash(infohash),
+                    CacheEntryRecord.status.in_(statuses),
+                )
+            ).all()
+        return [self._to_model(record) for record in records]
+
+    def count_ready_or_optimizing_for_race_group(self, race_group: str) -> int:
+        with self.db_manager.session() as session:
+            query = select(func.count()).select_from(CacheEntryRecord).where(
+                CacheEntryRecord.race_group == race_group,
+                CacheEntryRecord.status.in_([
+                    CacheEntryStatusEnum.OPTIMIZING.value,
+                    CacheEntryStatusEnum.READY.value,
+                ]),
+            )
+            return int(session.scalar(query) or 0)
 
     def _write_entry(self, cache_key: str, entry: CacheEntryModel) -> None:
         infohash, index = self.parse_cache_key(cache_key)

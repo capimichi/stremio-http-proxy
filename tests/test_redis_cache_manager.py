@@ -127,3 +127,62 @@ async def test_redis_cache_manager_delete_and_exists(logger_factory):
     assert await manager.delete("key") is True
     mock_redis.exists.assert_awaited_once_with("key")
     mock_redis.delete.assert_awaited_once_with("key")
+
+
+@pytest.mark.asyncio
+async def test_redis_acquire_and_release_lock_token_checked(logger_factory, monkeypatch):
+    mock_redis = AsyncMock()
+    mock_redis.set.return_value = True
+    mock_redis.eval.return_value = 1
+    manager = RedisCacheManager(
+        redis_url="redis://redis:6379/0",
+        logger_factory=logger_factory,
+        enabled=True,
+        redis_client=mock_redis,
+    )
+    monkeypatch.setattr(manager, "_new_client", lambda: mock_redis)
+
+    assert await manager.acquire_lock("qb:lock:abc", "tok-1", 300) is True
+    mock_redis.set.assert_awaited_once_with("qb:lock:abc", "tok-1", ex=300, nx=True)
+    assert await manager.release_lock("qb:lock:abc", "tok-1") is True
+    from stremio_http_proxy.manager.redis_cache_manager import LUA_RELEASE_LOCK
+    mock_redis.eval.assert_awaited_once_with(LUA_RELEASE_LOCK, 1, "qb:lock:abc", "tok-1")
+
+    mock_redis.eval.return_value = 0
+    assert await manager.release_lock("qb:lock:abc", "wrong") is False
+
+    mock_redis.set.return_value = None
+    assert await manager.acquire_lock("qb:lock:abc", "tok-2", 300) is False
+    mock_redis.exists.return_value = 1
+    assert await manager.is_locked("qb:lock:abc") is True
+    mock_redis.aclose.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_helpers_disabled_fail_open(logger_factory):
+    manager = RedisCacheManager(
+        redis_url="redis://redis:6379/0",
+        logger_factory=logger_factory,
+        enabled=False,
+    )
+    assert await manager.acquire_lock("k", "t", 60) is True
+    assert await manager.release_lock("k", "t") is False
+    assert await manager.is_locked("k") is False
+
+
+@pytest.mark.asyncio
+async def test_redis_acquire_lock_redis_down_fails_open(logger_factory, monkeypatch):
+    mock_redis = AsyncMock()
+    mock_redis.set.side_effect = ConnectionError("down")
+    mock_redis.eval.side_effect = ConnectionError("down")
+    mock_redis.exists.side_effect = ConnectionError("down")
+    manager = RedisCacheManager(
+        redis_url="redis://redis:6379/0",
+        logger_factory=logger_factory,
+        enabled=True,
+        redis_client=mock_redis,
+    )
+    monkeypatch.setattr(manager, "_new_client", lambda: mock_redis)
+    assert await manager.acquire_lock("k", "t", 60) is True
+    assert await manager.release_lock("k", "t") is False
+    assert await manager.is_locked("k") is False
