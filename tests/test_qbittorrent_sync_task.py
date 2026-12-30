@@ -55,7 +55,7 @@ def test_lock_acquired_runs_sync_and_releases_same_token():
     assert QbittorrentSyncTask(svc, redis, interval_seconds=30).run() is True
     assert svc.sync_calls == 1
     assert redis.acquired[0][0] == "qbittorrent:sync:lock"
-    assert redis.acquired[0][2] >= 1800
+    assert redis.acquired[0][2] >= 600
     assert redis.released == [(redis.acquired[0][0], redis.acquired[0][1])]
 
 

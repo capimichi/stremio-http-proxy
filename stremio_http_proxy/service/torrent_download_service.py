@@ -288,7 +288,7 @@ class TorrentDownloadService:
             torrent = await self._wait_for_metadata(infohash)
             if torrent is None:
                 return True
-            await self._prepare(cache_key, infohash, entry, QbittorrentOwnershipEnum.OWNED, zero_others=True)
+            await self._prepare(cache_key, infohash, entry, QbittorrentOwnershipEnum.OWNED)
             return True
 
         await self.qbittorrent_client.add_torrent(
@@ -302,7 +302,7 @@ class TorrentDownloadService:
             cache_key, None, None, QbittorrentOwnershipEnum.OWNED, False
         ):
             return False
-        await self._prepare(cache_key, infohash, entry, QbittorrentOwnershipEnum.OWNED, zero_others=True)
+        await self._prepare(cache_key, infohash, entry, QbittorrentOwnershipEnum.OWNED)
         return True
 
     async def _fetch_torrent_link(self, url: str, hops: int = 0) -> tuple[str, str | bytes]:
@@ -344,7 +344,7 @@ class TorrentDownloadService:
     ) -> bool:
         qhash = torrent.hash
         if entry.qb_file_index is None or entry.qb_owner is None:
-            return await self._prepare(cache_key, qhash, entry, owner, zero_others=False)
+            return await self._prepare(cache_key, qhash, entry, owner)
         if owner == QbittorrentOwnershipEnum.OWNED and torrent.state.is_stopped():
             # Our own torrent that a previous submit stopped for preparation
             # and then crashed: safe to resume. ADOPTED is left untouched.
@@ -389,13 +389,30 @@ class TorrentDownloadService:
             await self.qbittorrent_client.start(qhash)
         return True
 
+    def _compute_zero_others(
+        self, cache_key: str, infohash: str, owner: QbittorrentOwnershipEnum
+    ) -> bool:
+        """True when this OWNED entry is the first mapped episode of its torrent.
+
+        Decided under the infohash lock: if another QUEUED/DOWNLOADING entry on
+        the same infohash is already mapped we must leave the other file
+        priorities untouched (a season pack shared by multiple episodes).
+        """
+        if owner != QbittorrentOwnershipEnum.OWNED:
+            return False
+        others = [
+            e
+            for e in self.cache_manager.list_inflight_entries_by_infohash(infohash)
+            if e.cache_key != cache_key and e.qb_file_index is not None
+        ]
+        return not others
+
     async def _prepare(
         self,
         cache_key: str,
         qhash: str,
         entry: CacheEntry,
         owner: QbittorrentOwnershipEnum,
-        zero_others: bool,
     ) -> bool:
         files = await self.qbittorrent_client.get_files(qhash)
         if not files:
@@ -407,6 +424,7 @@ class TorrentDownloadService:
         if chosen.size < self.cache_manager.get_min_cache_size():
             raise TorrentDownloadError(f"file troppo piccolo: {chosen.size}")
 
+        zero_others = self._compute_zero_others(cache_key, entry.infohash or "", owner)
         t = await self.qbittorrent_client.get_torrent(qhash)
         state = t.state if t is not None else QbittorrentStateEnum.STOPPED
         if (
@@ -420,6 +438,7 @@ class TorrentDownloadService:
                 # Never touch file priorities while qBittorrent is running:
                 # the next sync pass retries.
                 return False
+            state = QbittorrentStateEnum.STOPPED
 
         if owner == QbittorrentOwnershipEnum.OWNED and zero_others:
             others = [f.index for f in files if f.index != chosen.index]
@@ -437,7 +456,17 @@ class TorrentDownloadService:
                     self.logger.warning("Rollback priorità fallito per %s", qhash)
             return False
 
-        if (owner == QbittorrentOwnershipEnum.OWNED and zero_others) or raised:
+        if owner == QbittorrentOwnershipEnum.ADOPTED:
+            # Adoption is only final once the mapping is written; tag the
+            # torrent here too so sync() keeps finding it (pending adoption
+            # from submit has no tags yet).
+            current_tags = t.tags if t is not None else []
+            if self.tag_adopted not in current_tags:
+                await self.qbittorrent_client.add_tags(
+                    qhash, [self.tag_adopted] + self._group_tags_for_entry(entry)
+                )
+
+        if raised or (owner == QbittorrentOwnershipEnum.OWNED and (zero_others or state.is_stopped())):
             await self.qbittorrent_client.start(qhash)
         return True
 
@@ -509,13 +538,20 @@ class TorrentDownloadService:
         if self._current_downloading(cache_key) is None:
             return
         now = time.time()
+        pending_adoption = (
+            entry.qb_owner == QbittorrentOwnershipEnum.ADOPTED
+            and entry.qb_file_index is None
+        )
+        if torrent is None and pending_adoption and entry.infohash:
+            # Pending adoption is written in submit() before the torrent gets
+            # its tag, so it is not returned by get_torrents(tag=...).
+            torrent = await self.qbittorrent_client.get_torrent(entry.infohash)
         if torrent is None:
             if entry.qb_owner is not None:
-                failed = self.cache_manager.try_mark_failed(
+                if self.cache_manager.try_mark_failed(
                     cache_key, "torrent scomparso da qBittorrent", attempt=entry.attempt
-                )
-                self.cache_manager.clear_qb_mapping(cache_key)
-                if failed:
+                ):
+                    self.cache_manager.clear_qb_mapping(cache_key)
                     await self._notify_failed(entry)
             return
 
@@ -525,14 +561,15 @@ class TorrentDownloadService:
             if self.tag_owned in torrent.tags
             else QbittorrentOwnershipEnum.ADOPTED
             if self.tag_adopted in torrent.tags
+            else QbittorrentOwnershipEnum.ADOPTED
+            if pending_adoption
             else None
         )
         if owner is None:
-            failed = self.cache_manager.try_mark_failed(
+            if self.cache_manager.try_mark_failed(
                 cache_key, "torrent non più gestito (tag mancante)", attempt=entry.attempt
-            )
-            self.cache_manager.clear_qb_mapping(cache_key)
-            if failed:
+            ):
+                self.cache_manager.clear_qb_mapping(cache_key)
                 await self._notify_failed(entry)
             return
 
@@ -562,7 +599,7 @@ class TorrentDownloadService:
 
         if entry.qb_file_index is None:
             try:
-                prepared = await self._prepare(cache_key, qhash, entry, owner, zero_others=False)
+                prepared = await self._prepare(cache_key, qhash, entry, owner)
             except TorrentDownloadError as exc:
                 if self.cache_manager.try_mark_failed(cache_key, str(exc), attempt=entry.attempt):
                     await self._release_entry(entry, qhash, by_hash)

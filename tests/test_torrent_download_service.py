@@ -191,11 +191,16 @@ async def test_submit_shared_infohash_second_episode_does_not_zero_first(tmp_pat
     ])
     qb.existing = make_torrent("a" * 40, ["stremio-proxy:owned"], state="downloading")
     svc = TorrentDownloadService(qb, cm, FakeLoggerFactory())
-    await svc.submit(k1)
-    await svc.submit(k2)
-    zero_calls = [c for c in qb.calls if c[0] == "prio" and c[3] == 0]
-    assert zero_calls == []
-    assert cm.get_entry(k1).qb_file_index == 1 and cm.get_entry(k2).qb_file_index == 2
+    await svc.submit(k1)  # first mapped entry of the pack: ours, zero the other file
+    assert [c for c in qb.calls if c[0] == "prio" and c[3] == 0] == [("prio", "a" * 40, (2,), 0)]
+    assert cm.get_entry(k1).qb_file_index == 1
+    # the torrent was stopped for zeroing; simulate qB resuming it
+    qb.existing = qb.existing.model_copy(update={"state": QbittorrentStateEnum.DOWNLOADING})
+    qb.calls.clear()
+    await svc.submit(k2)  # second entry: must NOT zero file 1 again
+    assert [c for c in qb.calls if c[0] == "prio" and c[3] == 0] == []
+    assert ("prio", "a" * 40, (2,), 1) in qb.calls
+    assert cm.get_entry(k2).qb_file_index == 2
 
 
 @pytest.mark.asyncio
@@ -1003,3 +1008,79 @@ async def test_sync_cancelled_entry_torrent_gone_just_clears_mapping(sync_env):
     await env.svc.sync()
     assert env.cm.get_entry(key).qb_owner is None
     assert not any(c[0] in ("prio", "delete") for c in qb.calls)
+
+
+@pytest.mark.asyncio
+async def test_sync_pending_adoption_without_tag_is_found_and_mapped(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = env.cm.build_cache_key_from_parts("a" * 40, 1)
+    await enqueue(env.cm, key, index=1, filename="S01E01.mkv", video_size=100)
+    env.cm.try_mark_downloading(key, attempt=1)
+    # submit() ran before metadata: owner stored, no tag yet
+    env.cm.try_set_qb_mapping(key, None, None, QbittorrentOwnershipEnum.ADOPTED, False)
+    qb.torrents["a" * 40] = make_torrent("a" * 40, ["user-personal"], state="downloading")
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.2, priority=0),
+    ]
+
+    await env.svc.sync()
+
+    e = env.cm.get_entry(key)
+    assert e.status == CacheEntryStatusEnum.DOWNLOADING
+    assert e.qb_owner == QbittorrentOwnershipEnum.ADOPTED and e.qb_file_index == 0
+    assert e.qb_raised_priority is True
+    assert ("prio", "a" * 40, (0,), 1) in qb.calls
+    add = [c for c in qb.calls if c[0] == "add_tags"]
+    assert add and add[0][2][0] == "stremio-proxy:adopted"
+    assert "stremio-proxy:adopted" in qb.torrents["a" * 40].tags
+
+
+@pytest.mark.asyncio
+async def test_sync_prepares_owned_pending_with_zero_others_only_when_first(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    k1 = env.cm.build_cache_key_from_parts("a" * 40, 1)
+    k2 = env.cm.build_cache_key_from_parts("a" * 40, 2)
+    await enqueue(env.cm, k1, index=1, filename="S01E01.mkv"); await enqueue(env.cm, k2, index=2, filename="S01E02.mkv")
+    env.cm.try_mark_downloading(k1, attempt=1); env.cm.try_mark_downloading(k2, attempt=1)
+    env.cm.try_set_qb_mapping(k1, None, None, QbittorrentOwnershipEnum.OWNED, False)
+    env.cm.try_set_qb_mapping(k2, None, None, QbittorrentOwnershipEnum.OWNED, False)
+    qb.torrents["a" * 40] = _owned_torrent(state="downloading", progress=0.1)
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="Show/S01E01.mkv", size=100, progress=0.1, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E02.mkv", size=100, progress=0.1, priority=1),
+    ]
+
+    await env.svc.sync()
+
+    # exactly one entry (the first processed) zeroes the other file after stopping
+    seq = [c[0] for c in qb.calls]
+    assert seq.count("stop") == 1 and seq.index("stop") < seq.index("prio")
+    zeros = [c for c in qb.calls if c[0] == "prio" and c[3] == 0]
+    assert len(zeros) == 1
+    assert env.cm.get_entry(k1).qb_file_index == 0
+    assert env.cm.get_entry(k2).qb_file_index == 1
+    assert ("prio", "a" * 40, (0,), 1) in qb.calls
+    assert ("prio", "a" * 40, (1,), 1) in qb.calls
+
+
+@pytest.mark.asyncio
+async def test_sync_pending_adoption_ambiguous_file_fails_without_tags(sync_env):
+    qb = SyncQb()
+    env = sync_env(qb)
+    key = env.cm.build_cache_key_from_parts("a" * 40, 1)
+    await enqueue(env.cm, key, index=1, filename="other.mkv", video_size=None)
+    env.cm.try_mark_downloading(key, attempt=1)
+    env.cm.try_set_qb_mapping(key, None, None, QbittorrentOwnershipEnum.ADOPTED, False)
+    qb.torrents["a" * 40] = make_torrent("a" * 40, ["user-personal"], state="downloading")
+    qb.files_by_hash["a" * 40] = [
+        QbittorrentFile(index=0, name="A.mkv", size=100, progress=0.1, priority=1),
+        QbittorrentFile(index=1, name="B.mkv", size=100, progress=0.1, priority=1),
+    ]
+
+    await env.svc.sync()
+
+    e = env.cm.get_entry(key)
+    assert e.status == CacheEntryStatusEnum.FAILED and e.qb_owner is None
+    assert not any(c[0] in ("add_tags", "delete", "prio") for c in qb.calls)

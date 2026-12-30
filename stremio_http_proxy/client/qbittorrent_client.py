@@ -10,7 +10,9 @@ LOGIN_BACKOFF_SECONDS = 300.0
 
 
 class QbittorrentError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class QbittorrentClient:
@@ -92,7 +94,8 @@ class QbittorrentClient:
                     raise QbittorrentError(f"{method} {path} -> 403 dopo re-login")
             if response.status_code >= 400:
                 raise QbittorrentError(
-                    f"{method} {path} -> {response.status_code}: {response.text[:200]}"
+                    f"{method} {path} -> {response.status_code}: {response.text[:200]}",
+                    status_code=response.status_code,
                 )
             return response
 
@@ -132,7 +135,7 @@ class QbittorrentClient:
                 data={"category": category, "savePath": save_path or ""},
             )
         except QbittorrentError as exc:
-            if "already exists" in str(exc).lower():
+            if exc.status_code == 409:
                 return
             raise
 

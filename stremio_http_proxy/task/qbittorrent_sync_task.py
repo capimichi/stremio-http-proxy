@@ -51,7 +51,7 @@ class QbittorrentSyncTask(AbstractPeriodicTask):
 
     async def _run_locked(self) -> bool:
         token = uuid.uuid4().hex
-        ttl = max(int(self.interval_seconds) * 4, 1800)
+        ttl = max(int(self.interval_seconds) * 4, 600)
         redis = self.redis_cache_manager
         if redis is not None:
             acquired = await redis.acquire_lock(SYNC_LOCK_KEY, token, ttl)

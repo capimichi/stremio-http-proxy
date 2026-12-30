@@ -182,7 +182,9 @@ def test_ensure_category_ignores_only_already_exists():
         return handler
 
     asyncio.run(_client(make(409, "Category 'x' already exists")).ensure_category("x"))
+    # Conflict is recognised from the HTTP status, whatever the body text
+    asyncio.run(_client(make(409, "Conflict")).ensure_category("x"))
     with pytest.raises(QbittorrentError):
-        asyncio.run(_client(make(500, "boom")).ensure_category("x"))
+        asyncio.run(_client(make(500, "already exists")).ensure_category("x"))
     with pytest.raises(QbittorrentError):
         asyncio.run(_client(make(403, "Forbidden")).ensure_category("x"))
