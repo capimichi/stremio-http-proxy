@@ -25,6 +25,9 @@ VIDEO_EXTENSIONS = {
 FILENAME_EXACT_SCORE = 100
 FILENAME_NORMALIZED_SCORE = 90
 FILENAME_PARTIAL_SCORE = 40
+GENERIC_FILENAME_SCORE = 20
+FOLDER_NAME_SCORE = 85
+FOLDER_NAME_PARTIAL_SCORE = 45
 VIDEO_SIZE_SCORE = 60
 EPISODE_FILENAME_SCORE = 35
 EPISODE_FOLDER_SCORE = 30
@@ -37,14 +40,31 @@ SMALL_FILE_PENALTY = -50
 MIN_RESOLVE_SCORE = EPISODE_PATH_SCORE
 MIN_RESOLVE_MARGIN = 10
 MIN_PARTIAL_NAME_LENGTH = 12
+MIN_FOLDER_PARTIAL_LENGTH = 8
 SMALL_FILE_BYTES = 10 * 1024 * 1024
 VIDEO_SIZE_TOLERANCE_BYTES = 1024 * 1024
 
 NON_EPISODE_PATTERN = re.compile(r"(^|[^a-z0-9])(samples?|trailers?|extras?|featurettes?)([^a-z0-9]|$)", re.IGNORECASE)
+NON_EPISODE_DIRECTORIES = {"sample", "samples", "trailer", "trailers", "extra", "extras", "featurette", "featurettes"}
+GENERIC_FILENAME_STEMS = {"video", "movie", "film", "stream", "main"}
+SEASON_TOKEN_PATTERN = re.compile(
+    r"\b(?:season|stagione|stagioni|saison|staffel|temporada|series|s)\s*[._-]?\s*\d{1,2}\b",
+    re.IGNORECASE,
+)
+LEAF_X_FILENAME_PATTERN = re.compile(r"\b\d{1,2}[xX]\d{1,2}\b")
+# Pack/season range folders ("Show.S01E01-09", "Stagioni 1-5") describe a
+# span, not one episode: never score them as episode directories.
+RANGE_DIRECTORY_PATTERN = re.compile(
+    r"\b(?:s\d{1,2}[._-]?e\d{1,3}\s*[-~–—]\s*(?:s\d{1,2}[._-]?)?e?\d{1,3}"
+    r"|s\d{1,2}\s*[-~–—]\s*s?\d{1,2}"
+    r"|(?:season|stagion[ei]|saison|staffel|temporada)\s*\d{1,2}\s*[-~–—]\s*\d{1,2})\b",
+    re.IGNORECASE,
+)
 
 DECISIVE_STRATEGIES = {
     FileMatchStrategyEnum.FILENAME_EXACT,
     FileMatchStrategyEnum.FILENAME_NORMALIZED,
+    FileMatchStrategyEnum.FOLDER_MATCH,
 }
 
 
@@ -73,11 +93,18 @@ def rank_torrent_files(file_stats: list[dict], target: FileTarget) -> list[Score
     patterns = _build_episode_patterns(season, episode) if season is not None and episode is not None else None
     target_basename = _basename(target.filename) if target.filename else None
     target_normalized = _normalize_filename(target.filename) if target.filename else None
+    target_stem = _file_stem(target_basename) if target_basename else None
+    target_stem_normalized = _normalize_text(target_stem) if target_stem else None
+    target_is_generic = _is_generic_stem(target_stem_normalized)
+    target_dir_normalized = [
+        _normalize_text(part) for part in _dir_parts(target.filename or "") if _normalize_text(part)
+    ]
 
     scored_files = []
     for file in video_files:
         path = str(file.get("path", ""))
         filename = _basename(path)
+        dir_parts = _dir_parts(path)
         file_id = _to_int(file.get("id"))
         length = _to_int(file.get("length"))
         if file_id is None or file_id <= 0:
@@ -88,7 +115,13 @@ def rank_torrent_files(file_stats: list[dict], target: FileTarget) -> list[Score
         strategy = FileMatchStrategyEnum.UNRESOLVED
 
         if target_basename and filename:
-            if filename.lower() == target_basename.lower():
+            if target_is_generic:
+                # "video.mkv" may be every file in the torrent: it identifies
+                # nothing by itself, the folder/episode/size signals decide.
+                if target_stem_normalized and _normalize_text(_file_stem(filename)) == target_stem_normalized:
+                    score += GENERIC_FILENAME_SCORE
+                    reasons.append("filename_generic")
+            elif filename.lower() == target_basename.lower():
                 score += FILENAME_EXACT_SCORE
                 reasons.append("filename_exact")
                 strategy = FileMatchStrategyEnum.FILENAME_EXACT
@@ -102,6 +135,18 @@ def rank_torrent_files(file_stats: list[dict], target: FileTarget) -> list[Score
                 if strategy == FileMatchStrategyEnum.UNRESOLVED:
                     strategy = FileMatchStrategyEnum.FILENAME_PARTIAL
 
+        folder_match = _match_folder(dir_parts, target_stem_normalized, target_dir_normalized)
+        if folder_match is not None:
+            folder_score, folder_reason = folder_match
+            score += folder_score
+            reasons.append(folder_reason)
+            if strategy == FileMatchStrategyEnum.UNRESOLVED:
+                strategy = (
+                    FileMatchStrategyEnum.FOLDER_MATCH
+                    if folder_reason == "folder_name_exact"
+                    else FileMatchStrategyEnum.FOLDER_PARTIAL_MATCH
+                )
+
         if target.video_size and length is not None and abs(length - target.video_size) <= VIDEO_SIZE_TOLERANCE_BYTES:
             score += VIDEO_SIZE_SCORE
             reasons.append("video_size")
@@ -114,11 +159,10 @@ def rank_torrent_files(file_stats: list[dict], target: FileTarget) -> list[Score
                 reasons.append("episode_filename")
                 if strategy == FileMatchStrategyEnum.UNRESOLVED:
                     strategy = FileMatchStrategyEnum.EPISODE
-            elif _in_season_folder(path, patterns) and (
-                patterns["folder_episode"].search(filename) or patterns["episode_start"].search(filename)
-            ):
-                score += EPISODE_FOLDER_SCORE
-                reasons.append("episode_folder")
+            elif (folder_episode := _folder_episode_match(dir_parts, patterns, season, episode)) is not None:
+                folder_score, folder_reason = folder_episode
+                score += folder_score
+                reasons.append(folder_reason)
                 if strategy == FileMatchStrategyEnum.UNRESOLVED:
                     strategy = FileMatchStrategyEnum.EPISODE
             elif _in_season_folder(path, patterns) and patterns["episode_anywhere"].search(filename):
@@ -136,7 +180,14 @@ def rank_torrent_files(file_stats: list[dict], target: FileTarget) -> list[Score
             score += LEGACY_INDEX_SCORE
             reasons.append("legacy_index")
 
-        if NON_EPISODE_PATTERN.search(filename):
+        non_episode = bool(NON_EPISODE_PATTERN.search(filename))
+        if not non_episode and _has_non_episode_directory(dir_parts):
+            # A show literally named "Extras" keeps its episode hits.
+            filename_has_episode = patterns is not None and (
+                patterns["filename"].search(filename) or patterns["filename_x"].search(filename)
+            )
+            non_episode = not filename_has_episode
+        if non_episode:
             score += NON_EPISODE_PENALTY
             reasons.append("non_episode_penalty")
 
@@ -203,6 +254,93 @@ def _basename(value: str) -> str:
 
 def _normalize_filename(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", _basename(value).lower())
+
+
+def _normalize_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def _dir_parts(value: str) -> list[str]:
+    return [part for part in value.replace("\\", "/").strip().split("/")[:-1] if part]
+
+
+def _file_stem(value: str) -> str:
+    """"video.mkv" -> "video"; names without extension stay unchanged."""
+    stem, _ = os.path.splitext(value)
+    return stem
+
+
+def _is_generic_stem(stem: str | None) -> bool:
+    if not stem:
+        return False
+    normalized = _normalize_text(stem)
+    return normalized in GENERIC_FILENAME_STEMS
+
+
+def _has_non_episode_directory(dir_parts: list[str]) -> bool:
+    for part in dir_parts:
+        tokens = re.findall(r"[a-z0-9]+", part.lower())
+        if any(token in NON_EPISODE_DIRECTORIES for token in tokens):
+            return True
+    return False
+
+
+def _folder_episode_match(
+    dir_parts: list[str],
+    patterns: dict[str, re.Pattern],
+    season: int,
+    episode: int,
+) -> tuple[int, str] | None:
+    """Episode info carried by directory names (the file itself may be a generic video.mkv)."""
+    if not dir_parts:
+        return None
+    for part in dir_parts:
+        if RANGE_DIRECTORY_PATTERN.search(part):
+            continue
+        if patterns["filename"].search(part) or patterns["filename_x"].search(part):
+            return EPISODE_FOLDER_SCORE, "episode_folder"
+        if LEAF_X_FILENAME_PATTERN.fullmatch(part.strip()):
+            match = LEAF_X_FILENAME_PATTERN.search(part)
+            if match and match.group(0).lower() == f"{season}x{episode}":
+                return EPISODE_FOLDER_SCORE, "episode_folder"
+
+    leaf = dir_parts[-1]
+    if RANGE_DIRECTORY_PATTERN.search(leaf) or SEASON_TOKEN_PATTERN.search(leaf):
+        # "Season 1" alone (generic video.mkv) carries no episode number.
+        return None
+    ancestors = dir_parts[:-1]
+    has_season_dir = any(SEASON_TOKEN_PATTERN.search(part) for part in ancestors)
+    in_target_season = any(patterns["season_folder"].search(part) for part in ancestors)
+    if has_season_dir and not in_target_season:
+        return None
+    if patterns["folder_episode"].search(leaf) or patterns["episode_start"].search(leaf):
+        return EPISODE_FOLDER_SCORE, "episode_folder"
+    if patterns["episode_anywhere"].search(leaf):
+        return EPISODE_FOLDER_SCORE, "episode_folder"
+    return None
+
+
+def _match_folder(
+    dir_parts: list[str],
+    target_stem_normalized: str | None,
+    target_dir_normalized: list[str],
+) -> tuple[int, str] | None:
+    if not dir_parts:
+        return None
+    dirs_normalized = [normalized for normalized in (_normalize_text(part) for part in dir_parts) if normalized]
+    target_candidates = list(target_dir_normalized)
+    if target_stem_normalized and not _is_generic_stem(target_stem_normalized):
+        target_candidates.append(target_stem_normalized)
+    for target in target_candidates:
+        for candidate in dirs_normalized:
+            if target == candidate:
+                return FOLDER_NAME_SCORE, "folder_name_exact"
+            if (
+                min(len(target), len(candidate)) >= MIN_FOLDER_PARTIAL_LENGTH
+                and (target in candidate or candidate in target)
+            ):
+                return FOLDER_NAME_PARTIAL_SCORE, "folder_name_partial"
+    return None
 
 
 def _is_partial_name_match(target_name: str, candidate_name: str) -> bool:

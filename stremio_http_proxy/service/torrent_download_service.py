@@ -15,19 +15,22 @@ from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 from stremio_http_proxy.enum.qbittorrent_state_enum import QbittorrentStateEnum
+from stremio_http_proxy.helper.file_match_helper import (
+    build_file_target,
+    rank_torrent_files,
+    select_torrent_file,
+)
 from stremio_http_proxy.helper.hash_helper import extract_infohash, normalize_infohash
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.model.cache_entry import CacheEntry
+from stremio_http_proxy.model.file_target import FileTarget
 from stremio_http_proxy.model.qbittorrent_file import QbittorrentFile
 from stremio_http_proxy.model.qbittorrent_torrent import QbittorrentTorrent
+from stremio_http_proxy.model.resolved_file import ResolvedFile
 
 QB_REMOTE_DOWNLOADS = PurePosixPath("/downloads")
-VIDEO_EXTENSIONS = (
-    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".m2ts",
-    ".wmv", ".flv", ".mpg", ".mpeg", ".ogm", ".vob", ".3gp",
-)
 INFOHASH_LOCK_TTL_SECONDS = 300
 METADATA_POLL_INTERVAL_SECONDS = 0.5
 STOP_WAIT_SECONDS = 5.0
@@ -57,58 +60,26 @@ def _enqueue_optimize(cache_key: str) -> bool:
         return False
 
 
-def normalize_name(value: str | None) -> str:
-    text = (value or "").replace("\xa0", " ")
-    text = re.sub(r"\s+", " ", text).strip().casefold()
-    return text.replace("\\", "/")
+def to_file_stats(files: list[QbittorrentFile]) -> list[dict]:
+    """Map qBittorrent's 0-based files to the TorrServer file_stats shape (1-based ids)."""
+    return [{"id": file.index + 1, "path": file.name, "length": file.size} for file in files]
 
 
-def is_video_file(file: QbittorrentFile) -> bool:
-    return PurePosixPath(file.name.replace("\\", "/")).suffix.lower() in VIDEO_EXTENSIONS
-
-
-def choose_file(
+def _find_qbittorrent_file(
     files: list[QbittorrentFile],
-    target_path: str | None,
-    video_size: int | None,
+    resolved: ResolvedFile | None,
 ) -> QbittorrentFile | None:
+    if resolved is None:
+        return None
+    return next((file for file in files if file.index + 1 == resolved.file_id), None)
+
+
+def choose_file(files: list[QbittorrentFile], target: FileTarget) -> QbittorrentFile | None:
+    """Pick the qBittorrent file using the same ranking as TorrServer playback."""
     if not files:
         return None
-    videos = [f for f in files if is_video_file(f)]
-    if not videos:
-        # No obvious video extension: keep the full list so an explicit
-        # filename (from behaviorHints) can still match.
-        candidates = list(files)
-        if not target_path:
-            raise TorrentDownloadError("nessun file video nel torrent")
-    else:
-        candidates = videos
-
-    if target_path:
-        target_full = normalize_name(target_path)
-        target_base = PurePosixPath(target_full).name
-        for file in candidates:
-            if normalize_name(file.name) == target_full:
-                return file
-        base_matches = [f for f in candidates if PurePosixPath(normalize_name(f.name)).name == target_base]
-        if len(base_matches) == 1:
-            return base_matches[0]
-        if len(base_matches) > 1:
-            candidates = base_matches
-    elif len(candidates) == 1:
-        return candidates[0]
-
-    if video_size:
-        tolerance = max(1, int(video_size * 0.01))
-        size_matches = [f for f in candidates if abs(f.size - video_size) <= tolerance]
-        if len(size_matches) == 1:
-            return size_matches[0]
-
-    if not target_path and len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) == 1 and not target_path:
-        return candidates[0]
-    raise TorrentDownloadError("file target ambiguo")
+    scored_files = rank_torrent_files(to_file_stats(files), target)
+    return _find_qbittorrent_file(files, select_torrent_file(scored_files))
 
 
 class TorrentDownloadService:
@@ -194,7 +165,7 @@ class TorrentDownloadService:
         torrents = await self.qbittorrent_client.get_torrents()
         return next((t for t in torrents if t.match_key == infohash), None)
 
-    async def _target_path(self, entry: CacheEntry) -> tuple[str | None, int | None]:
+    async def _build_target(self, entry: CacheEntry) -> FileTarget:
         filename = entry.source_filename
         video_size = entry.source_video_size
         if filename is None and self.torrserver_client is not None and entry.source_link:
@@ -208,14 +179,38 @@ class TorrentDownloadService:
                     filename = stat.get("path") or filename
                     video_size = stat.get("length") or video_size
                     break
-        if filename:
-            # Drop the leading torrent folder (and TorrServer's "/" prefix) so
-            # it matches qBittorrent's relative file names too.
-            cleaned = filename.strip().replace("\\", "/").lstrip("/")
-            if "/" in cleaned:
-                cleaned = cleaned.rsplit("/", 1)[-1]
-            filename = cleaned
-        return filename, video_size
+        return build_file_target(
+            index=entry.cache_index,
+            filename=filename,
+            video_size=video_size,
+            content_id=entry.content_id,
+            content_type=entry.content_type,
+        )
+
+    async def _select_file(self, files: list[QbittorrentFile], entry: CacheEntry) -> QbittorrentFile | None:
+        target = await self._build_target(entry)
+        scored_files = rank_torrent_files(to_file_stats(files), target)
+        resolved = select_torrent_file(scored_files)
+        chosen = _find_qbittorrent_file(files, resolved)
+        if chosen is None:
+            self.logger.warning(
+                "Nessun file selezionabile per %s (content_id=%s, filename=%s, index=%s); top scores: %s",
+                entry.cache_key,
+                target.content_id,
+                target.filename,
+                target.file_index,
+                [(file.file_id, file.path, file.score) for file in scored_files[:3]],
+            )
+            return None
+        self.logger.info(
+            "File selezionato per %s: indice=%s (%s) strategy=%s score=%s",
+            entry.cache_key,
+            chosen.index,
+            chosen.name,
+            resolved.strategy,
+            resolved.score,
+        )
+        return chosen
 
     async def submit(self, cache_key: str) -> bool:
         entry = self.cache_manager.get_entry(cache_key)
@@ -364,8 +359,7 @@ class TorrentDownloadService:
             return self.cache_manager.try_set_qb_mapping(
                 cache_key, None, None, QbittorrentOwnershipEnum.ADOPTED, False
             )
-        target_path, video_size = await self._target_path(entry)
-        chosen = choose_file(files, target_path, video_size)
+        chosen = await self._select_file(files, entry)
         if chosen is None:
             raise TorrentDownloadError("nessun file selezionabile nel torrent")
         if chosen.size < self.cache_manager.get_min_cache_size():
@@ -417,8 +411,7 @@ class TorrentDownloadService:
         files = await self.qbittorrent_client.get_files(qhash)
         if not files:
             return False
-        target_path, video_size = await self._target_path(entry)
-        chosen = choose_file(files, target_path, video_size)
+        chosen = await self._select_file(files, entry)
         if chosen is None:
             raise TorrentDownloadError("nessun file selezionabile nel torrent")
         if chosen.size < self.cache_manager.get_min_cache_size():

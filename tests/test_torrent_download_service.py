@@ -7,6 +7,7 @@ import pytest
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 from stremio_http_proxy.enum.qbittorrent_state_enum import QbittorrentStateEnum
+from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.model.download_job import DownloadJob
 from stremio_http_proxy.model.qbittorrent_file import QbittorrentFile
 from stremio_http_proxy.model.qbittorrent_torrent import QbittorrentTorrent
@@ -335,19 +336,86 @@ async def test_submit_rejects_v2_only_link_and_ambiguous_files(tmp_path, monkeyp
         await TorrentDownloadService(FakeQb(), cm2, FakeLoggerFactory()).submit(k2)
 
 
-def test_choose_file_basename_and_size_rules():
-    files = [
-        QbittorrentFile(index=0, name="1.mkv", size=50, priority=1),
-        QbittorrentFile(index=1, name="Show/S01E01.mkv", size=100, priority=1),
+FUTURAMA_PACK_ROOT = "Futurama.S01E01-09.ITA-ENG.1080p.AMZN.WEB-DL.DD.2.0.H.264-AX"
+FUTURAMA_PACK_EPISODES = [
+    ("S01E01", 612521803),
+    ("S01E02", 934792729),
+    ("S01E03", 873906732),
+    ("S01E04", 932920934),
+    ("S01E05", 1150858503),
+    ("S01E06", 1028758935),
+    ("S01E07", 755944917),
+    ("S01E08", 1051371810),
+    ("S01E09", 1186530463),
+]
+
+
+def _futurama_pack_files():
+    return [
+        QbittorrentFile(
+            index=index,
+            name=f"{FUTURAMA_PACK_ROOT}/Futurama.{episode}.ITA-ENG.1080p.AMZN.WEB-DL.DD+2.0.H.264-AX.mkv",
+            size=size,
+            priority=1,
+        )
+        for index, (episode, size) in enumerate(FUTURAMA_PACK_EPISODES)
     ]
-    assert choose_file(files, "S01E01.mkv", None).index == 1
-    assert choose_file(files, "Show/S01E01.mkv", None).index == 1
-    assert choose_file(files, "other.mkv", 50).index == 0
-    with pytest.raises(TorrentDownloadError):
-        choose_file(files, "other.mkv", 999)
-    with pytest.raises(TorrentDownloadError):
-        choose_file(files, None, None)
-    assert choose_file([QbittorrentFile(index=0, name="x.mkv", size=1, priority=1)], None, None).index == 0
+
+
+def test_choose_file_uses_shared_file_match_rules():
+    files = [
+        QbittorrentFile(index=0, name="1.mkv", size=50_000_000, priority=1),
+        QbittorrentFile(index=1, name="Show/S01E01.mkv", size=100_000_000, priority=1),
+    ]
+    assert choose_file(files, build_file_target(filename="S01E01.mkv")).index == 1
+    assert choose_file(files, build_file_target(filename="Show/S01E01.mkv")).index == 1
+    assert choose_file(files, build_file_target(filename="other.mkv", video_size=50_000_000)).index == 0
+    assert choose_file(files, build_file_target(filename="other.mkv", video_size=999_000_000)) is None
+    assert choose_file(files, build_file_target()) is None
+    assert choose_file([QbittorrentFile(index=0, name="x.mkv", size=1, priority=1)], build_file_target()).index == 0
+
+
+@pytest.mark.parametrize(
+    ("episode", "expected_index"),
+    [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 7), (9, 8)],
+)
+def test_choose_file_matches_downloaded_futurama_pack_like_torrserver(episode, expected_index):
+    files = _futurama_pack_files()
+    filename = f"Futurama.S01E{episode:02d}.ITA-ENG.1080p.AMZN.WEB-DL.DD+2.0.H.264-AX.mkv"
+    target = build_file_target(
+        index=expected_index + 1,
+        filename=filename,
+        video_size=files[expected_index].size,
+        content_id=f"tt0149460:1:{episode}",
+        content_type="series",
+    )
+
+    chosen = choose_file(files, target)
+
+    assert chosen is not None
+    assert chosen.index == expected_index
+    assert chosen.name.endswith(f"/{filename}")
+
+
+@pytest.mark.parametrize(("episode", "expected_index"), [(1, 0), (3, 2), (9, 8)])
+def test_choose_file_falls_back_to_episode_match_from_content_id(episode, expected_index):
+    files = _futurama_pack_files()
+    target = build_file_target(content_id=f"tt0149460:1:{episode}", content_type="series")
+
+    chosen = choose_file(files, target)
+
+    assert chosen is not None
+    assert chosen.index == expected_index
+
+
+def test_choose_file_rejects_ambiguous_episode_files():
+    files = [
+        QbittorrentFile(index=0, name="Show.S01E05.1080p.mkv", size=2_000_000_000, priority=1),
+        QbittorrentFile(index=1, name="Show.S01E05.720p.mkv", size=1_500_000_000, priority=1),
+    ]
+    target = build_file_target(content_id="tt123:1:5", content_type="series")
+
+    assert choose_file(files, target) is None
 
 
 # ---------------------------------------------------------------------------
