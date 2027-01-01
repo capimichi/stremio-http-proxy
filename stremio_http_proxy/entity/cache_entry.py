@@ -13,6 +13,7 @@ class CacheEntry(Base):
         Index("ix_cache_entries_infohash_cache_index", "infohash", "cache_index", unique=True),
         Index("ix_cache_entries_media_item_id", "media_item_id"),
         Index("ix_cache_entries_race_group", "race_group"),
+        Index("ix_cache_entries_content_id", "content_id", "status"),
     )
 
     cache_key: Mapped[str] = mapped_column(String(128), primary_key=True)
