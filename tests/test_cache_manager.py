@@ -62,15 +62,7 @@ def test_build_cache_key_supports_http_urls(tmp_path):
 
 def test_count_and_candidate_attempted(tmp_path):
     manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    media_item_repo = MediaItemRepository(manager.db_manager)
-    media = media_repo.upsert_media(imdb_id="tt12345", media_type="series", title="Test Series")
-    item = media_item_repo.upsert_media_item(media_id=media.id, season=1, episode=2)
-
-    content_id = "series:tt12345:1:2"
+    content_id = "tt12345:1:2"
     key1 = "1111111111111111111111111111111111111111:0"
     key2 = "2222222222222222222222222222222222222222:0"
 
@@ -79,7 +71,7 @@ def test_count_and_candidate_attempted(tmp_path):
     assert manager.count_ready_for_content(content_id) == 0
 
     entry1 = manager.get_entry(key1).model_copy(
-        update={"status": CacheEntryStatusEnum.QUEUED, "media_item_id": item.id}
+        update={"status": CacheEntryStatusEnum.QUEUED, "content_id": content_id}
     )
     manager._write_entry(key1, entry1)
     assert manager.is_candidate_attempted(key1)
@@ -90,64 +82,14 @@ def test_count_and_candidate_attempted(tmp_path):
     manager._write_entry(key1, entry1_ready)
     assert manager.count_active_or_ready_for_content(content_id) == 1
     assert manager.count_ready_for_content(content_id) == 1
+    assert manager.count_ready_for_content("series:tt12345:1:2") == 1
 
     entry2 = manager.get_entry(key2).model_copy(
-        update={"status": CacheEntryStatusEnum.DOWNLOADING, "media_item_id": item.id}
+        update={"status": CacheEntryStatusEnum.DOWNLOADING, "content_id": content_id}
     )
     manager._write_entry(key2, entry2)
     assert manager.count_active_or_ready_for_content(content_id) == 2
     assert manager.count_ready_for_content(content_id) == 1
-
-
-def test_get_entries_for_content_prefix(tmp_path):
-    manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    media_item_repo = MediaItemRepository(manager.db_manager)
-    media = media_repo.upsert_media(imdb_id="tt12345", media_type="series", title="Test Series")
-    item1 = media_item_repo.upsert_media_item(media_id=media.id, season=1, episode=1)
-    item2 = media_item_repo.upsert_media_item(media_id=media.id, season=1, episode=2)
-    item3 = media_item_repo.upsert_media_item(media_id=media.id, season=2, episode=1)
-
-    key1 = "1111111111111111111111111111111111111111:0"
-    key2 = "2222222222222222222222222222222222222222:0"
-    key3 = "3333333333333333333333333333333333333333:0"
-
-    entry1 = manager.get_entry(key1).model_copy(
-        update={"status": CacheEntryStatusEnum.READY, "media_item_id": item1.id}
-    )
-    entry2 = manager.get_entry(key2).model_copy(
-        update={"status": CacheEntryStatusEnum.DOWNLOADING, "media_item_id": item2.id}
-    )
-    entry3 = manager.get_entry(key3).model_copy(
-        update={"status": CacheEntryStatusEnum.READY, "media_item_id": item3.id}
-    )
-    manager._write_entry(key1, entry1)
-    manager._write_entry(key2, entry2)
-    manager._write_entry(key3, entry3)
-
-    results_s1 = manager.get_entries_for_content_prefix("tt12345:1:")
-    assert len(results_s1) == 2
-    keys_s1 = {k for k, _ in results_s1}
-    assert keys_s1 == {key1, key2}
-
-    results_s2 = manager.get_entries_for_content_prefix("tt12345:2:")
-    assert len(results_s2) == 1
-    assert results_s2[0][0] == key3
-
-
-def test_write_entry_fallback_on_invalid_media_item_id(tmp_path):
-    manager = build_manager(tmp_path)
-    key = "4444444444444444444444444444444444444444:0"
-    entry = manager.get_entry(key).model_copy(
-        update={"status": CacheEntryStatusEnum.QUEUED, "media_item_id": 999999}
-    )
-    # Should not raise even if foreign key is not found (or gets saved with fallback)
-    manager._write_entry(key, entry)
-    saved = manager.get_entry(key)
-    assert saved.status == CacheEntryStatusEnum.QUEUED
 
 
 @pytest.mark.asyncio
@@ -178,14 +120,6 @@ async def test_reenqueue_entry(tmp_path):
 
 def test_get_ready_entries_by_content_series_and_movie(tmp_path):
     manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    media_item_repo = MediaItemRepository(manager.db_manager)
-
-    media = media_repo.upsert_media(imdb_id="tt0903747", media_type="series", title="Breaking Bad")
-    item = media_item_repo.upsert_media_item(media_id=media.id, season=1, episode=1, title="Pilot")
 
     file_path = tmp_path / "test_ep1.mkv"
     file_path.write_bytes(b"video content")
@@ -199,7 +133,7 @@ def test_get_ready_entries_by_content_series_and_movie(tmp_path):
             "title": "Breaking.Bad.S01E01.720p.mkv",
             "file_path": str(file_path),
             "size_bytes": len(b"video content"),
-            "media_item_id": item.id,
+            "content_id": "tt0903747:1:1",
             "content_type": "series",
         }
     )
@@ -209,20 +143,13 @@ def test_get_ready_entries_by_content_series_and_movie(tmp_path):
     assert len(ready) == 1
     assert ready[0].infohash == "1111111111111111111111111111111111111111"
     assert ready[0].cache_index == 0
+    assert len(manager.get_ready_entries_by_content("series:tt0903747:1:1")) == 1
 
     assert len(manager.get_ready_entries_by_content("tt0903747:1:2")) == 0
 
 
 def test_get_ready_entries_excludes_missing_file_or_non_ready(tmp_path):
     manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    media_item_repo = MediaItemRepository(manager.db_manager)
-
-    media = media_repo.upsert_media(imdb_id="tt0111161", media_type="movie", title="The Shawshank Redemption")
-    item = media_item_repo.upsert_media_item(media_id=media.id, season=None, episode=None, title="The Shawshank Redemption")
 
     key1 = "2222222222222222222222222222222222222222:0"
     entry1 = manager.get_entry(key1).model_copy(
@@ -232,7 +159,7 @@ def test_get_ready_entries_excludes_missing_file_or_non_ready(tmp_path):
             "status": CacheEntryStatusEnum.DOWNLOADING.value,
             "title": "Movie Downloading",
             "file_path": str(tmp_path / "nonexistent1.mkv"),
-            "media_item_id": item.id,
+            "content_id": "tt0111161",
         }
     )
     manager._write_entry(key1, entry1)
@@ -245,7 +172,7 @@ def test_get_ready_entries_excludes_missing_file_or_non_ready(tmp_path):
             "status": CacheEntryStatusEnum.READY.value,
             "title": "Movie Missing File",
             "file_path": str(tmp_path / "missing.mkv"),
-            "media_item_id": item.id,
+            "content_id": "tt0111161",
         }
     )
     manager._write_entry(key2, entry2)
@@ -456,72 +383,6 @@ def test_prune_keeps_active_optimizing_entry(tmp_path):
     manager.prune()
 
     assert manager.get_entry(key).status == CacheEntryStatusEnum.OPTIMIZING
-
-
-def test_write_entry_retries_only_on_foreign_key_violation(tmp_path, monkeypatch):
-    from sqlalchemy.exc import IntegrityError
-
-    manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    item_repo = MediaItemRepository(manager.db_manager)
-    media = media_repo.upsert_media(imdb_id="tt777", media_type="movie", title="Movie")
-    item = item_repo.upsert_media_item(media_id=media.id)
-    key = "9999999999999999999999999999999999999999:0"
-
-    original_save = manager._save_entry
-    calls = []
-
-    def flaky_save(cache_key, infohash, index, entry):
-        calls.append(entry.media_item_id)
-        if entry.media_item_id is not None:
-            raise IntegrityError("INSERT", {}, Exception("FOREIGN KEY constraint failed"))
-        return original_save(cache_key, infohash, index, entry)
-
-    monkeypatch.setattr(manager, "_save_entry", flaky_save)
-    entry = manager.get_entry(key).model_copy(update={"status": CacheEntryStatusEnum.QUEUED, "media_item_id": item.id})
-    manager._write_entry(key, entry)
-
-    assert calls == [item.id, None]
-    assert manager.get_entry(key).media_item_id is None
-
-    calls.clear()
-
-    def other_error(cache_key, infohash, index, entry):
-        calls.append(entry.media_item_id)
-        raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
-
-    monkeypatch.setattr(manager, "_save_entry", other_error)
-    with pytest.raises(IntegrityError):
-        manager._write_entry(key, entry)
-    assert calls == [item.id]
-
-
-def test_summarize_entries_by_media(tmp_path):
-    manager = build_manager(tmp_path)
-    from stremio_http_proxy.repository.media_repository import MediaRepository
-    from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-
-    media_repo = MediaRepository(manager.db_manager)
-    item_repo = MediaItemRepository(manager.db_manager)
-    media = media_repo.upsert_media(imdb_id="tt123", media_type="series", title="Show")
-    ep1 = item_repo.upsert_media_item(media_id=media.id, season=1, episode=1)
-    ep2 = item_repo.upsert_media_item(media_id=media.id, season=1, episode=2)
-
-    def write(key, status, media_item_id):
-        entry = manager.get_entry(key).model_copy(update={"status": status, "media_item_id": media_item_id})
-        manager._write_entry(key, entry)
-
-    write("1" * 40 + ":0", CacheEntryStatusEnum.READY, ep1.id)
-    write("2" * 40 + ":0", CacheEntryStatusEnum.READY, ep1.id)
-    write("3" * 40 + ":0", CacheEntryStatusEnum.OPTIMIZING, ep2.id)
-    write("4" * 40 + ":0", CacheEntryStatusEnum.FAILED, ep2.id)
-
-    summary = manager.summarize_entries_by_media()
-
-    assert summary[media.id] == {"ready": 2, "downloading": 1, "cached_episodes": 1}
 
 
 def test_qbittorrent_state_enum_mapping():
@@ -749,3 +610,25 @@ async def test_enqueue_inactive_entry_resets_qb_mapping(tmp_path):
     e = manager.get_entry(key)
     assert e.qb_owner is None and e.qb_file_index is None and e.qb_rel_path is None and e.qb_raised_priority is False
     assert e.race_group == "new" and e.source_filename == "S01E02.mkv" and e.source_video_size == 200
+
+
+@pytest.mark.asyncio
+async def test_enqueue_download_normalizes_content_id(tmp_path):
+    from stremio_http_proxy.model.download_job import DownloadJob
+
+    manager = build_manager(tmp_path)
+    key = "5555555555555555555555555555555555555555:0"
+    now = 1.0
+    job = DownloadJob(
+        job_id="j1",
+        cache_key=key,
+        link="magnet:?xt=urn:btih:5555555555555555555555555555555555555555",
+        content_type="series",
+        content_id="series:tt12345:1:2",
+        enqueued_at=now,
+        available_at=now,
+    )
+    assert await manager.enqueue_download(job) is True
+    entry = manager.get_entry(key)
+    assert entry.content_id == "tt12345:1:2"
+    assert manager.count_active_or_ready_for_content("tt12345:1:2") == 1

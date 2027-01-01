@@ -10,9 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 from stremio_http_proxy.entity.cache_entry import CacheEntry as CacheEntryRecord
-from stremio_http_proxy.entity.media import Media
-from stremio_http_proxy.entity.media_item import MediaItem
-from stremio_http_proxy.helper.content_id_helper import parse_content_id
+from stremio_http_proxy.helper.content_id_helper import normalize_content_id
 from stremio_http_proxy.helper.hash_helper import extract_infohash, hash_url, normalize_infohash
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.db_manager import DbManager
@@ -20,22 +18,6 @@ from stremio_http_proxy.model.cache_entry import CacheEntry as CacheEntryModel
 from stremio_http_proxy.model.download_job import DownloadJob
 
 OPTIMIZE_LEASE_EXPIRED_ERROR = "Ottimizzazione scaduta: nessun completamento entro il lease"
-DOWNLOADS_IN_PROGRESS_STATUSES = (
-    CacheEntryStatusEnum.DOWNLOADING,
-    CacheEntryStatusEnum.OPTIMIZING,
-)
-ACTIVE_CACHE_STATUSES = (
-    CacheEntryStatusEnum.READY,
-    *DOWNLOADS_IN_PROGRESS_STATUSES,
-)
-
-
-def is_foreign_key_violation(exc: IntegrityError) -> bool:
-    orig = exc.orig
-    args = getattr(orig, "args", ())
-    if args and args[0] == 1452:
-        return True
-    return "foreign key" in str(orig).lower()
 
 
 class CacheManager:
@@ -235,58 +217,32 @@ class CacheManager:
             ).all()
         return [(record.cache_key, self._to_model(record)) for record in records]
 
-    def count_ready_for_content(self, content_id: str | int) -> int:
+    def count_ready_for_content(self, content_id: str | None) -> int:
+        normalized = normalize_content_id(content_id)
+        if normalized is None:
+            return 0
         with self.db_manager.session() as session:
-            if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
-                query = select(func.count()).select_from(CacheEntryRecord).where(
-                    CacheEntryRecord.media_item_id == int(content_id),
-                    CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
-                )
-                return int(session.scalar(query) or 0)
-
-            imdb_id, _, season, episode, _ = parse_content_id(str(content_id))
-            query = (
-                select(func.count())
-                .select_from(CacheEntryRecord)
-                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                .join(Media, MediaItem.media_id == Media.id)
-                .where(
-                    Media.imdb_id == imdb_id,
-                    CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
-                )
+            query = select(func.count()).select_from(CacheEntryRecord).where(
+                CacheEntryRecord.content_id == normalized,
+                CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
             )
-            if season is not None and episode is not None:
-                query = query.where(MediaItem.season == season, MediaItem.episode == episode)
             return int(session.scalar(query) or 0)
 
-    def count_active_or_ready_for_content(self, content_id: str | int) -> int:
+    def count_active_or_ready_for_content(self, content_id: str | None) -> int:
+        normalized = normalize_content_id(content_id)
+        if normalized is None:
+            return 0
+        active_statuses = [
+            CacheEntryStatusEnum.READY.value,
+            CacheEntryStatusEnum.DOWNLOADING.value,
+            CacheEntryStatusEnum.QUEUED.value,
+            CacheEntryStatusEnum.OPTIMIZING.value,
+        ]
         with self.db_manager.session() as session:
-            active_statuses = [
-                CacheEntryStatusEnum.READY.value,
-                CacheEntryStatusEnum.DOWNLOADING.value,
-                CacheEntryStatusEnum.QUEUED.value,
-                CacheEntryStatusEnum.OPTIMIZING.value,
-            ]
-            if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
-                query = select(func.count()).select_from(CacheEntryRecord).where(
-                    CacheEntryRecord.media_item_id == int(content_id),
-                    CacheEntryRecord.status.in_(active_statuses),
-                )
-                return int(session.scalar(query) or 0)
-
-            imdb_id, _, season, episode, _ = parse_content_id(str(content_id))
-            query = (
-                select(func.count())
-                .select_from(CacheEntryRecord)
-                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                .join(Media, MediaItem.media_id == Media.id)
-                .where(
-                    Media.imdb_id == imdb_id,
-                    CacheEntryRecord.status.in_(active_statuses),
-                )
+            query = select(func.count()).select_from(CacheEntryRecord).where(
+                CacheEntryRecord.content_id == normalized,
+                CacheEntryRecord.status.in_(active_statuses),
             )
-            if season is not None and episode is not None:
-                query = query.where(MediaItem.season == season, MediaItem.episode == episode)
             return int(session.scalar(query) or 0)
 
     def is_candidate_attempted(self, cache_key: str, failed_cooldown_seconds: float | None = None) -> bool:
@@ -315,49 +271,6 @@ class CacheManager:
                 select(CacheEntryRecord)
                 .order_by(CacheEntryRecord.created_at.desc(), CacheEntryRecord.last_accessed_at.desc())
             ).all()
-        return [(record.cache_key, self._to_model(record)) for record in records]
-
-    def get_entries_for_content(self, content_id: str | int | None) -> list[tuple[str, CacheEntryModel]]:
-        if not content_id:
-            return []
-        with self.db_manager.session() as session:
-            if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
-                records = session.scalars(
-                    select(CacheEntryRecord)
-                    .where(CacheEntryRecord.media_item_id == int(content_id))
-                    .order_by(CacheEntryRecord.created_at.desc())
-                ).all()
-            else:
-                imdb_id, _, season, episode, _ = parse_content_id(str(content_id))
-                query = (
-                    select(CacheEntryRecord)
-                    .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                    .join(Media, MediaItem.media_id == Media.id)
-                    .where(Media.imdb_id == imdb_id)
-                )
-                if season is not None and episode is not None:
-                    query = query.where(MediaItem.season == season, MediaItem.episode == episode)
-                query = query.order_by(CacheEntryRecord.created_at.desc())
-                records = session.scalars(query).all()
-        return [(record.cache_key, self._to_model(record)) for record in records]
-
-    def get_entries_for_content_prefix(self, prefix: str) -> list[tuple[str, CacheEntryModel]]:
-        if not prefix:
-            return []
-        with self.db_manager.session() as session:
-            parts = prefix.rstrip(":").split(":")
-            imdb_id = parts[0]
-            season = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
-            query = (
-                select(CacheEntryRecord)
-                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                .join(Media, MediaItem.media_id == Media.id)
-                .where(Media.imdb_id == imdb_id)
-            )
-            if season is not None:
-                query = query.where(MediaItem.season == season)
-            query = query.order_by(CacheEntryRecord.created_at.desc())
-            records = session.scalars(query).all()
         return [(record.cache_key, self._to_model(record)) for record in records]
 
     async def enqueue_download(self, job: DownloadJob) -> bool:
@@ -406,8 +319,7 @@ class CacheManager:
                 "max_attempts": job.max_attempts,
                 "trigger": job.trigger,
                 "content_type": job.content_type,
-                "content_id": job.content_id,
-                "media_item_id": job.media_item_id,
+                "content_id": normalize_content_id(job.content_id),
                 "available_at": job.available_at,
                 "claimed_at": None,
                 "claimed_by": None,
@@ -446,7 +358,6 @@ class CacheManager:
             trigger=entry.trigger or "manual",
             content_type=entry.content_type,
             content_id=entry.content_id,
-            media_item_id=entry.media_item_id,
             enqueued_at=now,
             available_at=now,
         )
@@ -888,23 +799,7 @@ class CacheManager:
 
     def _write_entry(self, cache_key: str, entry: CacheEntryModel) -> None:
         infohash, index = self.parse_cache_key(cache_key)
-        try:
-            self._save_entry(cache_key, infohash, index, entry)
-        except IntegrityError as e:
-            if entry.media_item_id is None or not is_foreign_key_violation(e):
-                raise
-            self.logger.warning(
-                "Failed to save cache entry %s with media_item_id %s, retrying without media_item_id: %s",
-                cache_key,
-                entry.media_item_id,
-                e,
-            )
-            self._save_entry(
-                cache_key,
-                infohash,
-                index,
-                entry.model_copy(update={"media_item_id": None}),
-            )
+        self._save_entry(cache_key, infohash, index, entry)
 
     def _save_entry(self, cache_key: str, infohash: str, index: int, entry: CacheEntryModel) -> None:
         with self.db_manager.session() as session:
@@ -1021,50 +916,8 @@ class CacheManager:
         self._purge_entry_files(infohash, index)
         self.logger.info("Deleted cache entry %s (%s)", cache_key, reason)
 
-    def summarize_entries_by_media(self) -> dict[int, dict[str, int]]:
-        summary: dict[int, dict[str, int]] = {}
-        with self.db_manager.session() as session:
-            status_rows = session.execute(
-                select(MediaItem.media_id, CacheEntryRecord.status, func.count(CacheEntryRecord.cache_key))
-                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                .where(CacheEntryRecord.status.in_(ACTIVE_CACHE_STATUSES))
-                .group_by(MediaItem.media_id, CacheEntryRecord.status)
-            ).all()
-            cached_episode_rows = session.execute(
-                select(MediaItem.media_id, func.count(func.distinct(CacheEntryRecord.media_item_id)))
-                .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                .where(CacheEntryRecord.status == CacheEntryStatusEnum.READY)
-                .group_by(MediaItem.media_id)
-            ).all()
-        for media_id, status, count in status_rows:
-            stats = summary.setdefault(media_id, {"ready": 0, "downloading": 0, "cached_episodes": 0})
-            if status == CacheEntryStatusEnum.READY:
-                stats["ready"] += int(count or 0)
-            else:
-                stats["downloading"] += int(count or 0)
-        for media_id, count in cached_episode_rows:
-            stats = summary.setdefault(media_id, {"ready": 0, "downloading": 0, "cached_episodes": 0})
-            stats["cached_episodes"] = int(count or 0)
-        return summary
-
-    def _resolve_content_id(self, media_item_id: int | None) -> str | None:
-        if not media_item_id:
-            return None
-        try:
-            with self.db_manager.session() as session:
-                item = session.get(MediaItem, media_item_id)
-                if item is not None:
-                    media = session.get(Media, item.media_id)
-                    if media and media.imdb_id:
-                        if item.season is not None and item.episode is not None:
-                            return f"{media.imdb_id}:{item.season}:{item.episode}"
-                        return media.imdb_id
-        except Exception:
-            pass
-        return None
-
     def _to_model(self, record: CacheEntryRecord) -> CacheEntryModel:
-        content_id = self._resolve_content_id(record.media_item_id) or getattr(record, "content_id", None)
+        content_id = record.content_id
         return CacheEntryModel(
             cache_key=record.cache_key,
             infohash=record.infohash,
@@ -1091,7 +944,6 @@ class CacheManager:
             trigger=record.trigger,
             content_type=record.content_type,
             content_id=content_id,
-            media_item_id=record.media_item_id,
             available_at=record.available_at,
             claimed_at=record.claimed_at,
             claimed_by=record.claimed_by,
@@ -1128,9 +980,7 @@ class CacheManager:
         record.max_attempts = entry.max_attempts
         record.trigger = entry.trigger
         record.content_type = entry.content_type
-        if hasattr(entry, "content_id"):
-            record.content_id = entry.content_id
-        record.media_item_id = entry.media_item_id
+        record.content_id = entry.content_id
         record.available_at = entry.available_at
         record.claimed_at = entry.claimed_at
         record.claimed_by = entry.claimed_by
@@ -1145,38 +995,18 @@ class CacheManager:
         record.source_video_size = entry.source_video_size
 
     def get_ready_entry_by_content(self, infohash: str, content_id: str | None) -> CacheEntryModel | None:
-        if not content_id:
-            return None
-        normalized = normalize_infohash(infohash)
-        if not normalized:
+        normalized_content = normalize_content_id(content_id)
+        normalized_infohash = normalize_infohash(infohash)
+        if normalized_content is None or not normalized_infohash:
             return None
         with self.db_manager.session() as session:
-            if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
-                query = (
-                    select(CacheEntryRecord)
-                    .where(
-                        CacheEntryRecord.infohash == normalized,
-                        CacheEntryRecord.media_item_id == int(content_id),
-                        CacheEntryRecord.status == CacheEntryStatusEnum.READY,
-                    )
+            records = session.scalars(
+                select(CacheEntryRecord).where(
+                    CacheEntryRecord.infohash == normalized_infohash,
+                    CacheEntryRecord.content_id == normalized_content,
+                    CacheEntryRecord.status == CacheEntryStatusEnum.READY,
                 )
-                records = session.scalars(query).all()
-            else:
-                imdb_id, _, season, episode, _ = parse_content_id(str(content_id))
-                query = (
-                    select(CacheEntryRecord)
-                    .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                    .join(Media, MediaItem.media_id == Media.id)
-                    .where(
-                        CacheEntryRecord.infohash == normalized,
-                        Media.imdb_id == imdb_id,
-                        CacheEntryRecord.status == CacheEntryStatusEnum.READY,
-                    )
-                )
-                if season is not None and episode is not None:
-                    query = query.where(MediaItem.season == season, MediaItem.episode == episode)
-                records = session.scalars(query).all()
-
+            ).all()
         for r in records:
             if Path(r.file_path).exists():
                 return self._to_model(r)
@@ -1185,49 +1015,21 @@ class CacheManager:
     def is_content_ready(self, infohash: str, content_id: str | None) -> bool:
         return self.get_ready_entry_by_content(infohash, content_id) is not None
 
-    def get_ready_entries_by_content(self, content_id: str | int | None) -> list[CacheEntryModel]:
-        if not content_id:
+    def get_ready_entries_by_content(self, content_id: str | None) -> list[CacheEntryModel]:
+        normalized = normalize_content_id(content_id)
+        if normalized is None:
             return []
         with self.db_manager.session() as session:
-            if isinstance(content_id, int) or (isinstance(content_id, str) and content_id.isdigit()):
-                query = (
-                    select(CacheEntryRecord)
-                    .where(
-                        CacheEntryRecord.media_item_id == int(content_id),
-                        CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
-                    )
-                    .order_by(
-                        CacheEntryRecord.last_accessed_at.desc(),
-                        CacheEntryRecord.completed_at.desc(),
-                        CacheEntryRecord.created_at.desc(),
-                    )
+            records = session.scalars(
+                select(CacheEntryRecord)
+                .where(
+                    CacheEntryRecord.content_id == normalized,
+                    CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
                 )
-                records = session.scalars(query).all()
-            else:
-                imdb_id, _, season, episode, _ = parse_content_id(str(content_id))
-                query = (
-                    select(CacheEntryRecord)
-                    .join(MediaItem, CacheEntryRecord.media_item_id == MediaItem.id)
-                    .join(Media, MediaItem.media_id == Media.id)
-                    .where(
-                        Media.imdb_id == imdb_id,
-                        CacheEntryRecord.status == CacheEntryStatusEnum.READY.value,
-                    )
-                )
-                if season is not None and episode is not None:
-                    query = query.where(MediaItem.season == season, MediaItem.episode == episode)
-                query = query.order_by(
+                .order_by(
                     CacheEntryRecord.last_accessed_at.desc(),
                     CacheEntryRecord.completed_at.desc(),
                     CacheEntryRecord.created_at.desc(),
                 )
-                records = session.scalars(query).all()
-
-        ready_entries: list[CacheEntryModel] = []
-        for r in records:
-            if Path(r.file_path).exists():
-                ready_entries.append(self._to_model(r))
-        return ready_entries
-
-
-
+            ).all()
+        return [self._to_model(r) for r in records if Path(r.file_path).exists()]

@@ -35,8 +35,6 @@ class CacheEntry(BaseModel):
     claimed_by: str | None = None
     processing_expires_at: float | None = None
     last_error: str | None = None
-    media_item_id: int | None = None
-    content_id: str | None = None
     qb_file_index: int | None = None
     qb_rel_path: str | None = None
     qb_owner: QbittorrentOwnershipEnum | None = None
