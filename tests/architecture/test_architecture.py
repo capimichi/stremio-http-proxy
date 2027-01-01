@@ -45,12 +45,7 @@ ALLOWED_LAYER_EDGES: set[tuple[str, str]] = {
     ("stremio_http_proxy.client.upstream_cached_client", "stremio_http_proxy.manager.redis_cache_manager"),
 }
 ALLOWED_ENTRY_POINT_IMPORTS: set[tuple[str, str]] = {
-    ("stremio_http_proxy.controller.browser_controller", "stremio_http_proxy.manager.jinja_manager"),
-    ("stremio_http_proxy.controller.browser_controller", "stremio_http_proxy.repository.media_item_repository"),
-    ("stremio_http_proxy.controller.browser_controller", "stremio_http_proxy.repository.media_repository"),
-    ("stremio_http_proxy.controller.dashboard_controller", "stremio_http_proxy.manager.jinja_manager"),
     ("stremio_http_proxy.controller.playback_controller", "stremio_http_proxy.client.torrserver_client"),
-    ("stremio_http_proxy.controller.playback_controller", "stremio_http_proxy.repository.playback_history_repository"),
     ("stremio_http_proxy.task.cleanup_cache_task", "stremio_http_proxy.manager.cache_manager"),
     ("stremio_http_proxy.task.download_media_task", "stremio_http_proxy.client.torrserver_client"),
     ("stremio_http_proxy.task.download_media_task", "stremio_http_proxy.manager.cache_manager"),

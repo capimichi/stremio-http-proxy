@@ -14,14 +14,6 @@ class FakeCacheService:
         return self._file_path
 
 
-class FakeDashboardService:
-    pass
-
-
-class FakeBasicAuthService:
-    security = None
-
-
 @pytest.mark.asyncio
 async def test_cache_controller_serve_avi_file(tmp_path):
     video_file = tmp_path / "0.media"
@@ -34,8 +26,6 @@ async def test_cache_controller_serve_avi_file(tmp_path):
     controller = CacheController(
         cache_service=FakeCacheService(file_path=str(video_file)),
         cache_token_service=token_service,
-        dashboard_service=FakeDashboardService(),
-        basic_auth_service=FakeBasicAuthService(),
     )
 
     response = await controller.serve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, expires=expires, token=token)
@@ -52,8 +42,6 @@ async def test_cache_controller_serve_invalid_token(tmp_path):
     controller = CacheController(
         cache_service=FakeCacheService(file_path=str(tmp_path / "0.media")),
         cache_token_service=token_service,
-        dashboard_service=FakeDashboardService(),
-        basic_auth_service=FakeBasicAuthService(),
     )
 
     with pytest.raises(HTTPException) as exc_info:
@@ -71,8 +59,6 @@ async def test_cache_controller_serve_not_found():
     controller = CacheController(
         cache_service=FakeCacheService(file_path=None),
         cache_token_service=token_service,
-        dashboard_service=FakeDashboardService(),
-        basic_auth_service=FakeBasicAuthService(),
     )
 
     with pytest.raises(HTTPException) as exc_info:
@@ -95,8 +81,6 @@ def test_cache_controller_head_and_get_methods(tmp_path):
     controller = CacheController(
         cache_service=FakeCacheService(file_path=str(video_file)),
         cache_token_service=token_service,
-        dashboard_service=FakeDashboardService(),
-        basic_auth_service=FakeBasicAuthService(),
     )
 
     app = FastAPI()
@@ -114,4 +98,5 @@ def test_cache_controller_head_and_get_methods(tmp_path):
     get_resp = client.get(f"/cache/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0?expires={expires}&token={token}")
     assert get_resp.status_code == 200
     assert len(get_resp.content) == len(b"RIFF\x24\x00\x00\x00AVI LIST" + b"\x00" * 100)
+    assert client.get("/downloads").status_code == 404
 

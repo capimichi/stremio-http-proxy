@@ -3,6 +3,12 @@ import pytest
 from stremio_http_proxy.container.default_container import DefaultContainer
 
 
+@pytest.fixture(autouse=True)
+def _isolated_sqlite(monkeypatch, tmp_path):
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "cache.sqlite"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+
 def test_default_container_requires_app_secret(monkeypatch):
     monkeypatch.setattr("stremio_http_proxy.container.default_container.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.delenv("APP_SECRET", raising=False)
@@ -95,17 +101,15 @@ def test_default_container_registers_optimize_media_task(monkeypatch):
     assert registry.has("optimize_media")
 
 
-def test_default_container_injects_media_metadata_service_into_download_queue_service(monkeypatch):
+def test_default_container_download_queue_has_no_media_metadata_service(monkeypatch):
     from stremio_http_proxy.service.download_queue_service import DownloadQueueService
-    from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 
     DefaultContainer.instance = None
     monkeypatch.setattr("stremio_http_proxy.container.default_container.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setenv("APP_SECRET", "test-secret")
     container = DefaultContainer()
     dqs = container.get(DownloadQueueService)
-    assert dqs.media_metadata_service is not None
-    assert isinstance(dqs.media_metadata_service, MediaMetadataService)
+    assert not hasattr(dqs, "media_metadata_service")
 
 
 def test_default_container_injects_upstream_cached_client_when_enabled(monkeypatch):

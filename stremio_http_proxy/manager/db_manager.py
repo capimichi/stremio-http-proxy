@@ -12,9 +12,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from stremio_http_proxy.entity.base import Base
 # Import all entities to register them with Base.metadata
 from stremio_http_proxy.entity.cache_entry import CacheEntry  # noqa: F401
-from stremio_http_proxy.entity.media import Media  # noqa: F401
-from stremio_http_proxy.entity.media_item import MediaItem  # noqa: F401
-from stremio_http_proxy.entity.playback_history import PlaybackHistory  # noqa: F401
 
 logger = logging.getLogger(__name__)
 

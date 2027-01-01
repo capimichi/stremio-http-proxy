@@ -38,7 +38,6 @@ ALLOWED_BELOW: dict[str, list[int]] = {
     "env-outside-container:stremio_http_proxy/command/worker_command.py": [],
     "env-outside-container:stremio_http_proxy/manager/db_manager.py": [],
     "env-outside-container:stremio_http_proxy/task/download_media_task.py": [],
-    "http-outside-client:stremio_http_proxy/manager/media_asset_manager.py": [],
     "http-outside-client:stremio_http_proxy/service/torrent_download_service.py": [],
     "http-outside-client:stremio_http_proxy/task/download_media_task.py": [],
 }

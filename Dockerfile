@@ -14,8 +14,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY pyproject.toml README.md alembic.ini ./
 COPY alembic ./alembic
 COPY stremio_http_proxy ./stremio_http_proxy
-COPY templates ./templates
-COPY static ./static
 
 RUN pip install --no-cache-dir .
 

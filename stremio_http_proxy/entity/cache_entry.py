@@ -1,5 +1,5 @@
 import sqlalchemy as sa
-from sqlalchemy import BigInteger, Boolean, Double, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Double, Float, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from stremio_http_proxy.entity.base import Base
@@ -40,9 +40,8 @@ class CacheEntry(Base):
     max_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True, default=3)
     trigger: Mapped[str | None] = mapped_column(String(32), nullable=True)
     content_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    media_item_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("media_items.id", ondelete="SET NULL"), nullable=True
-    )
+    # Legacy column (DB keeps the FK and the table until Phase 4); the app no longer writes it.
+    media_item_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     available_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     claimed_at: Mapped[float | None] = mapped_column(Double, nullable=True)
     claimed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)

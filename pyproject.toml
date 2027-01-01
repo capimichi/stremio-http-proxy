@@ -17,7 +17,6 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "sqlalchemy>=2.0.36",
     "uvicorn>=0.32.0",
-    "jinja2>=3.1.4",
     "filetype>=1.2.0",
     "alembic>=1.14.0",
     "pymysql>=1.1.0",
@@ -63,16 +62,9 @@ max-statements = 88
 # Pre-existing lint debt, one entry per file (baseline.md). Remove a code from
 # a file when it is fixed; never add new entries.
 [tool.ruff.lint.per-file-ignores]
-"stremio_http_proxy/api.py" = ["E402"]
-"stremio_http_proxy/controller/browser_controller.py" = ["F401"]
-"stremio_http_proxy/service/hub_service.py" = ["E701"]
-"stremio_http_proxy/service/media_metadata_service.py" = ["F401"]
 "stremio_http_proxy/service/torrent_download_service.py" = ["F401"]
-"tests/test_browser_controller.py" = ["F401"]
 "tests/test_cache_manager.py" = ["E401", "E702"]
-"tests/test_dashboard_controller.py" = ["F401"]
 "tests/test_default_container.py" = ["E402", "F401"]
-"tests/test_hub_service.py" = ["F401", "F841"]
 "tests/test_qbittorrent_sync_task.py" = ["F401"]
 "tests/test_stream_rewrite_service.py" = ["F541", "F841"]
 "tests/test_torrent_download_service.py" = ["E702", "F841"]

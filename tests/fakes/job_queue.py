@@ -26,12 +26,6 @@ class FakeJobQueue:
     def enqueue_download(self, cache_key: str) -> None:
         self._record("download", cache_key)
 
-    def enqueue_fetch_media(
-        self, content_type: str, content_id: str, category: str | None = None
-    ) -> str:
-        self._record("fetch_media", content_type, content_id, category)
-        return f"job-{len(self.calls)}"
-
     def enqueue_fetch_next_episode(
         self,
         content_type: str,
@@ -40,15 +34,6 @@ class FakeJobQueue:
         countdown: int | None = None,
     ) -> None:
         self._record("fetch_next_episode", content_type, content_id, category, countdown)
-
-    def enqueue_enrich_media_metadata(
-        self,
-        media_id: int | None,
-        imdb_id: str | None,
-        media_type: str,
-        season: int | None = None,
-    ) -> None:
-        self._record("enrich_media_metadata", media_id, imdb_id, media_type, season)
 
     def enqueue_optimize(self, cache_key: str) -> bool:
         self._record("optimize", cache_key)

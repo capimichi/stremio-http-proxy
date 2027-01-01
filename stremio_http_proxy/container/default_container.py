@@ -8,7 +8,6 @@ from celery import Celery
 from celery.signals import after_setup_logger, after_setup_task_logger
 
 from stremio_http_proxy.client.qbittorrent_client import QbittorrentClient
-from stremio_http_proxy.client.tmdb_client import TMDBClient
 from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.client.upstream_client import UpstreamClient
 from stremio_http_proxy.client.upstream_cached_client import UpstreamCachedClient
@@ -17,36 +16,18 @@ from stremio_http_proxy.config.celery_config import CeleryConfig
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.db_manager import DbManager
-from stremio_http_proxy.manager.jinja_manager import JinjaManager
 from stremio_http_proxy.manager.job_queue_manager import JobQueueManager
 from stremio_http_proxy.model.torrent_timings import TorrentTimings
-from stremio_http_proxy.manager.media_asset_manager import MediaAssetManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
-
-import stremio_http_proxy.entity.playback_history  # noqa: F401 — ensure table creation
-import stremio_http_proxy.entity.media  # noqa: F401 — ensure table creation
-import stremio_http_proxy.entity.media_item  # noqa: F401 — ensure table creation
 from stremio_http_proxy.enum.optimize_media_target_enum import OptimizeMediaTargetEnum
-from stremio_http_proxy.controller.hub_controller import HubController
-from stremio_http_proxy.repository.media_repository import MediaRepository
-from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
-from stremio_http_proxy.repository.playback_history_repository import PlaybackHistoryRepository
-from stremio_http_proxy.service.hub_service import HubService
-from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
 from stremio_http_proxy.service.file_resolver_service import FileResolverService
-from stremio_http_proxy.task.enrich_media_metadata_task import EnrichMediaMetadataTask
-
-from stremio_http_proxy.service.basic_auth_service import BasicAuthService
 from stremio_http_proxy.service.cache_service import CacheService
 from stremio_http_proxy.service.cache_token_service import CacheTokenService
-from stremio_http_proxy.service.dashboard_service import DashboardService
 from stremio_http_proxy.service.next_episode_prefetch_service import NextEpisodePrefetchService
-from stremio_http_proxy.service.content_browser_service import ContentBrowserService
 from stremio_http_proxy.service.stream_rewrite_service import StreamRewriteService
 from stremio_http_proxy.service.torrent_health_service import TorrentHealthService
 from stremio_http_proxy.task.task_registry import TaskRegistry
-from stremio_http_proxy.task.fetch_media_task import FetchMediaTask
 from stremio_http_proxy.task.fetch_next_episode_task import FetchNextEpisodeTask
 from stremio_http_proxy.task.optimize_media_task import OptimizeMediaTask
 from stremio_http_proxy.task.download_media_task import DownloadMediaTask
@@ -95,12 +76,9 @@ class DefaultContainer:
         self.public_base_url = os.environ.get("PUBLIC_BASE_URL", f"http://localhost:{self.api_port}")
         self.cache_base_url = os.environ.get("CACHE_BASE_URL", "").strip() or self.public_base_url
         self.app_secret = os.environ.get("APP_SECRET")
-        self.dashboard_basic_auth_user = os.environ.get("DASHBOARD_BASIC_AUTH_USER")
-        self.dashboard_basic_auth_password = os.environ.get("DASHBOARD_BASIC_AUTH_PASSWORD")
         self.cache_token_ttl_seconds = int(os.environ.get("CACHE_TOKEN_TTL_SECONDS", str(72 * 60 * 60)))
         self.log_dir = os.environ.get("LOG_DIR", "var/log")
         self.local_cache_dir = os.environ.get("LOCAL_CACHE_DIR", "var/cache")
-        self.media_dir = os.environ.get("MEDIA_DIR", "var/media")
         self.sqlite_path = os.environ.get("SQLITE_PATH", "var/db/cache.sqlite")
         self.database_url = os.environ.get("DATABASE_URL")
         self.local_cache_max_age_days = int(os.environ.get("LOCAL_CACHE_MAX_AGE_DAYS", "7"))
@@ -120,8 +98,6 @@ class DefaultContainer:
         self.prefetch_delay_seconds = int(os.environ.get("PREFETCH_DELAY_SECONDS", "120"))
         self.log_level = os.environ.get("LOG_LEVEL", "INFO")
         self.request_timeout_seconds = int(os.environ.get("REQUEST_TIMEOUT_SECONDS", "20"))
-        self.template_dir = os.environ.get("TEMPLATE_DIR", "templates")
-        self.tmdb_api_key = os.environ.get("TMDB_API_KEY")
         self.optimize_media_enabled = os.environ.get("OPTIMIZE_MEDIA_ENABLED", "true").lower() == "true"
         self.optimize_media_target = OptimizeMediaTargetEnum.from_str(os.environ.get("OPTIMIZE_MEDIA_TARGET"))
         self.optimize_media_gpu_enabled = os.environ.get("OPTIMIZE_MEDIA_GPU_ENABLED", "true").lower() == "true"
@@ -163,9 +139,7 @@ class DefaultContainer:
     CELERY_TASK_MODULES = (
         "stremio_http_proxy.task.download_media_task",
         "stremio_http_proxy.task.optimize_media_task",
-        "stremio_http_proxy.task.fetch_media_task",
         "stremio_http_proxy.task.fetch_next_episode_task",
-        "stremio_http_proxy.task.enrich_media_metadata_task",
         "stremio_http_proxy.task.cleanup_cache_task",
         "stremio_http_proxy.task.qbittorrent_sync_task",
     )
@@ -289,10 +263,6 @@ class DefaultContainer:
             failed_cooldown_seconds=self.failed_cache_cooldown_seconds,
             optimizing_lease_seconds=self.celery_task_time_limit + 300,
         )
-        basic_auth_service = BasicAuthService(
-            self.dashboard_basic_auth_user,
-            self.dashboard_basic_auth_password,
-        )
         cache_token_service = CacheTokenService(self.app_secret, self.cache_token_ttl_seconds)
         cache_service = CacheService(
             cache_manager,
@@ -302,7 +272,6 @@ class DefaultContainer:
             cache_base_url=self.cache_base_url,
         )
         torrent_health_service = TorrentHealthService(torrserver_client)
-        tmdb_client = TMDBClient(self.tmdb_api_key)
         stream_rewrite_service = StreamRewriteService(
             self.public_base_url,
             cache_manager,
@@ -312,29 +281,10 @@ class DefaultContainer:
             self.torrserver_health_check_timeout_seconds,
             optimize_media_target=self.optimize_media_target,
         )
-        media_repository = MediaRepository(db_manager)
-        media_item_repository = MediaItemRepository(db_manager)
-        media_metadata_service = MediaMetadataService(
-            media_repository=media_repository,
-            media_item_repository=media_item_repository,
-            tmdb_client=tmdb_client,
-            logger_factory=logger_factory,
-            job_queue=self.job_queue_manager,
-        )
-        media_asset_manager = MediaAssetManager(self.media_dir, logger_factory)
-        content_browser_service = ContentBrowserService(
-            upstream_client,
-            tmdb_client,
-            stream_rewrite_service,
-            media_repository=media_repository,
-            media_item_repository=media_item_repository,
-            media_asset_manager=media_asset_manager,
-        )
         download_queue_service = DownloadQueueService(
             cache_manager,
             self.download_max_attempts,
             self.cache_enabled,
-            media_metadata_service=media_metadata_service,
             job_queue=self.job_queue_manager,
         )
         next_episode_prefetch_service = NextEpisodePrefetchService(
@@ -379,7 +329,6 @@ class DefaultContainer:
 
         task_registry = TaskRegistry()
         fetch_next_episode_task = FetchNextEpisodeTask(next_episode_prefetch_service)
-        fetch_media_task = FetchMediaTask(next_episode_prefetch_service)
         optimize_media_task = OptimizeMediaTask(
             cache_manager,
             logger_factory,
@@ -390,7 +339,6 @@ class DefaultContainer:
             preset=self.optimize_media_preset,
             redis_cache_manager=redis_cache_manager,
         )
-        enrich_media_metadata_task = EnrichMediaMetadataTask(media_metadata_service)
         download_media_task = DownloadMediaTask(
             torrserver_client,
             cache_manager,
@@ -412,15 +360,10 @@ class DefaultContainer:
         )
 
         task_registry.register(fetch_next_episode_task)
-        task_registry.register(fetch_media_task)
         task_registry.register(optimize_media_task)
-        task_registry.register(enrich_media_metadata_task)
         task_registry.register(download_media_task)
         task_registry.register(cleanup_cache_task)
         task_registry.register(qbittorrent_sync_task)
-        jinja_manager = JinjaManager(self.template_dir)
-        dashboard_service = DashboardService(cache_manager, self.public_base_url, media_repository=media_repository, media_item_repository=media_item_repository)
-        playback_history_repository = PlaybackHistoryRepository(db_manager)
         playback_controller = PlaybackController(
             torrserver_client,
             file_resolver_service,
@@ -428,19 +371,7 @@ class DefaultContainer:
             download_queue_service,
             next_episode_prefetch_service,
             logger_factory,
-            playback_history_repository=playback_history_repository,
-            media_metadata_service=media_metadata_service,
         )
-        hub_service = HubService(
-            playback_history_repository=playback_history_repository,
-            media_item_repository=media_item_repository,
-            cache_manager=cache_manager,
-            next_episode_prefetch_service=next_episode_prefetch_service,
-            media_repository=media_repository,
-            media_metadata_service=media_metadata_service,
-            job_queue=self.job_queue_manager,
-        )
-        hub_controller = HubController(hub_service, basic_auth_service)
         serve_command = ServeCommand(self.api_host, self.api_port)
 
         self._bind_local_instances(locals())
@@ -455,33 +386,19 @@ class DefaultContainer:
         (StreamRewriteService, "stream_rewrite_service"),
         (DbManager, "db_manager"),
         (CacheManager, "cache_manager"),
-        (BasicAuthService, "basic_auth_service"),
         (CacheTokenService, "cache_token_service"),
         (CacheService, "cache_service"),
         (DownloadQueueService, "download_queue_service"),
-        (DashboardService, "dashboard_service"),
         (TaskRegistry, "task_registry"),
         (NextEpisodePrefetchService, "next_episode_prefetch_service"),
-        (PlaybackHistoryRepository, "playback_history_repository"),
-        (MediaRepository, "media_repository"),
-        (MediaItemRepository, "media_item_repository"),
-        (MediaMetadataService, "media_metadata_service"),
         (PlaybackController, "playback_controller"),
-        (HubService, "hub_service"),
-        (HubController, "hub_controller"),
-        (MediaAssetManager, "media_asset_manager"),
-        (TMDBClient, "tmdb_client"),
-        (ContentBrowserService, "content_browser_service"),
         (DownloadMediaTask, "download_media_task"),
         (CleanupCacheTask, "cleanup_cache_task"),
         (QbittorrentSyncTask, "qbittorrent_sync_task"),
         (TorrentDownloadService, "torrent_download_service"),
         (QbittorrentClient, "qbittorrent_client"),
         (OptimizeMediaTask, "optimize_media_task"),
-        (FetchMediaTask, "fetch_media_task"),
         (FetchNextEpisodeTask, "fetch_next_episode_task"),
-        (EnrichMediaMetadataTask, "enrich_media_metadata_task"),
-        (JinjaManager, "jinja_manager"),
         (ServeCommand, "serve_command"),
         (Celery, "celery_app"),
         (JobQueueManager, "job_queue_manager"),

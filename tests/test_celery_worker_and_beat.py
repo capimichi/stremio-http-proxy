@@ -19,8 +19,6 @@ from stremio_http_proxy.task_names import (
     ALL_QUEUES,
     CLEANUP_CACHE_TASK,
     DOWNLOAD_MEDIA_TASK,
-    ENRICH_MEDIA_METADATA_TASK,
-    FETCH_MEDIA_TASK,
     FETCH_NEXT_EPISODE_TASK,
     OPTIMIZE_MEDIA_TASK,
     QBITTORRENT_SYNC_TASK,
@@ -38,6 +36,8 @@ def container(monkeypatch, tmp_path):
     monkeypatch.setenv("CELERY_BROKER_URL", "memory://")
     monkeypatch.setenv("CELERY_RESULT_BACKEND", "cache+memory://")
     monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "cache.sqlite"))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     DefaultContainer.instance = None
     celery_state.set_default_app(None)
     celery_state._tls.current_app = None
@@ -67,7 +67,6 @@ def test_celery_app_configuration(celery_app):
     routes = celery_app.conf.task_routes
     assert routes[DOWNLOAD_MEDIA_TASK]["queue"] == "downloads"
     assert routes[OPTIMIZE_MEDIA_TASK]["queue"] == "transcode"
-    assert routes[FETCH_MEDIA_TASK]["queue"] == "default"
     assert routes[FETCH_NEXT_EPISODE_TASK]["queue"] == "default"
 
 
@@ -163,17 +162,12 @@ def test_manager_sends_by_name_on_contract_queue_without_retry():
     manager = JobQueueManager(app)
 
     manager.enqueue_download("hash:1")
-    job_id = manager.enqueue_fetch_media("series", "tt1:1:1", "tv")
     manager.enqueue_fetch_next_episode("series", "tt1:1:2", "tv", countdown=120)
-    manager.enqueue_enrich_media_metadata(1, "tt1", "movie", None)
     assert manager.enqueue_optimize("hash:2") is True
 
-    assert job_id == "job-42"
     expected = [
         (DOWNLOAD_MEDIA_TASK, "downloads", {"args": ["hash:1"], "kwargs": {}}),
-        (FETCH_MEDIA_TASK, "default", {"args": [], "kwargs": {"content_type": "series", "content_id": "tt1:1:1", "category": "tv"}}),
         (FETCH_NEXT_EPISODE_TASK, "default", {"args": [], "kwargs": {"content_type": "series", "content_id": "tt1:1:2", "category": "tv"}}),
-        (ENRICH_MEDIA_METADATA_TASK, "default", {"args": [], "kwargs": {"media_id": 1, "imdb_id": "tt1", "media_type": "movie", "season": None}}),
         (OPTIMIZE_MEDIA_TASK, "transcode", {"args": ["hash:2"], "kwargs": {}}),
     ]
     assert [(n, kw["queue"]) for n, kw in app.sent] == [(n, q) for n, q, _ in expected]
@@ -183,7 +177,7 @@ def test_manager_sends_by_name_on_contract_queue_without_retry():
         assert kwargs["args"] == payload["args"]
         assert kwargs["kwargs"] == payload["kwargs"]
         json.dumps({"args": kwargs["args"], "kwargs": kwargs["kwargs"]})
-    fetch_next = app.sent[2][1]
+    fetch_next = app.sent[1][1]
     assert fetch_next["countdown"] == 120
 
 
@@ -263,7 +257,7 @@ def test_inspect_raises_job_queue_error_on_transport_failure():
         manager.inspect_tasks()
 
 
-def test_api_process_has_configured_default_celery_app():
+def test_api_process_has_configured_default_celery_app(tmp_path):
     """Regression for the P1 bug: the API process never imported worker.py, so the
     default app had broker_url=None and every apply_async failed."""
     env = dict(os.environ)
@@ -272,8 +266,10 @@ def test_api_process_has_configured_default_celery_app():
             "APP_SECRET": "test-secret",
             "CELERY_BROKER_URL": "memory://",
             "CELERY_RESULT_BACKEND": "cache+memory://",
+            "SQLITE_PATH": str(tmp_path / "cache.sqlite"),
         }
     )
+    env.pop("DATABASE_URL", None)
     code = (
         "import celery\n"
         "import stremio_http_proxy.api\n"

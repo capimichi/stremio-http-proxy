@@ -15,8 +15,6 @@ from kombu.exceptions import OperationalError as KombuOperationalError
 
 from stremio_http_proxy.task_names import (
     DOWNLOAD_MEDIA_TASK,
-    ENRICH_MEDIA_METADATA_TASK,
-    FETCH_MEDIA_TASK,
     FETCH_NEXT_EPISODE_TASK,
     OPTIMIZE_MEDIA_TASK,
     TASK_QUEUE,
@@ -62,17 +60,6 @@ class JobQueueManager:
     def enqueue_download(self, cache_key: str) -> None:
         self._enqueue(DOWNLOAD_MEDIA_TASK, args=[cache_key])
 
-    def enqueue_fetch_media(
-        self,
-        content_type: str,
-        content_id: str,
-        category: str | None = None,
-    ) -> str | None:
-        return self._enqueue(
-            FETCH_MEDIA_TASK,
-            kwargs={"content_type": content_type, "content_id": content_id, "category": category},
-        )
-
     def enqueue_fetch_next_episode(
         self,
         content_type: str,
@@ -84,23 +71,6 @@ class JobQueueManager:
             FETCH_NEXT_EPISODE_TASK,
             kwargs={"content_type": content_type, "content_id": content_id, "category": category},
             countdown=countdown,
-        )
-
-    def enqueue_enrich_media_metadata(
-        self,
-        media_id: int | None,
-        imdb_id: str | None,
-        media_type: str,
-        season: int | None = None,
-    ) -> None:
-        self._enqueue(
-            ENRICH_MEDIA_METADATA_TASK,
-            kwargs={
-                "media_id": media_id,
-                "imdb_id": imdb_id,
-                "media_type": media_type,
-                "season": season,
-            },
         )
 
     def enqueue_optimize(self, cache_key: str) -> bool:
