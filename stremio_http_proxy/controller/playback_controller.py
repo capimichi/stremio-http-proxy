@@ -8,11 +8,8 @@ from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.service.cache_service import CacheService
-from stremio_http_proxy.helper.hash_helper import extract_infohash
-from stremio_http_proxy.repository.playback_history_repository import PlaybackHistoryRepository
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
 from stremio_http_proxy.service.file_resolver_service import FileResolverService
-from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 from stremio_http_proxy.service.next_episode_prefetch_service import NextEpisodePrefetchService
 
 
@@ -26,8 +23,6 @@ class PlaybackController:
         download_queue_service: DownloadQueueService,
         next_episode_prefetch_service: NextEpisodePrefetchService,
         logger_factory: LoggerFactory,
-        playback_history_repository: PlaybackHistoryRepository | None = None,
-        media_metadata_service: MediaMetadataService | None = None,
     ):
         self.logger = logger_factory.get_logger("stremio_http_proxy.api", "api.log")
         self.torrserver_client = torrserver_client
@@ -35,8 +30,6 @@ class PlaybackController:
         self.cache_service = cache_service
         self.download_queue_service = download_queue_service
         self.next_episode_prefetch_service = next_episode_prefetch_service
-        self.playback_history_repository = playback_history_repository
-        self.media_metadata_service = media_metadata_service
         self._in_flight_requests: set[tuple[str, int | None]] = set()
         self.router = APIRouter(tags=["Playback"])
         self.router.add_api_route("/play", self.play, methods=["GET", "HEAD"])
@@ -62,7 +55,7 @@ class PlaybackController:
         if is_http or content_id:
             fast_route = self._get_cached_route(link, index if is_http else None, content_id=content_id)
             if fast_route is not None:
-                self._record_playback(link, title, poster, category, index, content_type, content_id)
+                self._log_playback(link, index, content_id)
                 self._schedule_prefetch(content_type, content_id, category)
                 return RedirectResponse(url=fast_route, status_code=307)
 
@@ -78,7 +71,7 @@ class PlaybackController:
             resolved = await self.file_resolver_service.resolve(link, target)
 
         effective_index = resolved.file_id if resolved is not None else index
-        self._record_playback(link, title, poster, category, effective_index, content_type, content_id)
+        self._log_playback(link, effective_index, content_id)
 
         # Without a confident resolution the legacy index may point at another
         # episode, so only trust content-based cache lookups in that case.
@@ -114,52 +107,13 @@ class PlaybackController:
             status_code=307,
         )
 
-    def _record_playback(
+    def _log_playback(
         self,
         link: str,
-        title: str | None,
-        poster: str | None,
-        category: str | None,
         index: int | None,
-        content_type: str | None,
         content_id: str | None,
     ) -> None:
-        if not self.playback_history_repository:
-            return
-        try:
-            infohash = extract_infohash(link)
-            media_item_id = None
-            media_id = None
-            if self.media_metadata_service and content_id:
-                try:
-                    media, item = self.media_metadata_service.ensure_media_and_item(
-                        content_id=content_id,
-                        content_type=content_type,
-                        fallback_title=title,
-                        fallback_poster=poster,
-                    )
-                    media_item_id = item.id
-                    media_id = media.id
-                    if media.poster:
-                        poster = media.poster
-                except Exception as ex:
-                    self.logger.warning("Error resolving media metadata for playback: %s", ex)
-
-            self.playback_history_repository.record_playback(
-                media_item_id=media_item_id,
-                media_id=media_id,
-                content_id=content_id,
-                content_type=content_type,
-                title=title,
-                poster=poster,
-                category=category,
-                source_link=link,
-                infohash=infohash,
-                file_index=index,
-            )
-        except Exception as e:
-            self.logger.warning("Failed to record playback history: %s", e)
-
+        self.logger.info("Playback link=%s content_id=%s index=%s", link, content_id, index)
 
     def _schedule_prefetch(
         self,
