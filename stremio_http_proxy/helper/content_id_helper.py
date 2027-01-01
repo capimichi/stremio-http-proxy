@@ -41,3 +41,22 @@ def parse_content_id(
 
     determined_type = content_type or "movie"
     return content_id, content_id, None, None, determined_type
+
+
+_CONTENT_ID_PREFIXES = ("series:", "movie:")
+
+
+def normalize_content_id(content_id: str | None) -> str | None:
+    """Canonical content id: episode ``tt0149460:1:3``, movie ``tt0111161``."""
+    if not isinstance(content_id, str):
+        return None
+    value = content_id.strip()
+    if not value:
+        return None
+    media_id, _, season, episode, _ = parse_content_id(value)
+    if season is not None and episode is not None:
+        return f"{media_id}:{season}:{episode}"
+    for prefix in _CONTENT_ID_PREFIXES:
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+    return value or None
