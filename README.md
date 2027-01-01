@@ -1,6 +1,6 @@
-# Stremio HTTP Proxy & Media Hub
+# Stremio HTTP Proxy
 
-Un proxy avanzato e intelligente per addon Stremio, integrato con **TorrServer** e **MediaFlow Proxy**, dotato di un motore di caching locale in background, smart prefetching degli episodi successivi e una **Web Dashboard (Media Hub)** moderna e responsive.
+Un proxy avanzato e intelligente per addon Stremio, integrato con **TorrServer** e **MediaFlow Proxy**, dotato di un motore di caching locale in background e smart prefetching degli episodi successivi.
 
 ---
 
@@ -8,7 +8,7 @@ Un proxy avanzato e intelligente per addon Stremio, integrato con **TorrServer**
 
 - [Caratteristiche Principali](#-caratteristiche-principali)
 - [Architettura del Sistema](#-architettura-del-sistema)
-- [Web Dashboard (Media Hub)](#-web-dashboard-media-hub)
+- [Superficie HTTP](#-superficie-http)
 - [Variabili d'Ambiente](#-variabili-dambiente)
 - [Sviluppo Locale](#-sviluppo-locale)
 - [Deployment in Produzione con Ansible](#-deployment-in-produzione-con-ansible)
@@ -47,7 +47,7 @@ Un proxy avanzato e intelligente per addon Stremio, integrato con **TorrServer**
                           │ (Manifest, Streams, Play)
                           ▼
             ┌─────────────────────────────┐
-            │  stremio-http-proxy (API)   │◄────► TMDB API / Upstream Addon
+            │  stremio-http-proxy (API)   │◄────► Upstream Addon
             └──────┬───────────────┬──────┘
                    │               │
       (Torrent /   │               │ (HTTP/HLS Proxy)
@@ -72,44 +72,27 @@ Un proxy avanzato e intelligente per addon Stremio, integrato con **TorrServer**
 ```
 
 ### Componenti:
-1. **API Service (`stremio-http-proxy`)**: istanza FastAPI che gestisce il routing Stremio, il proxy verso l'addon upstream, l'autenticazione, la dashboard web e il serving dei file in cache.
+1. **API Service (`stremio-http-proxy`)**: istanza FastAPI che gestisce il routing Stremio, il proxy verso l'addon upstream, il redirect `/play` e il serving dei file in cache.
 2. **Worker Service (`stremio-http-proxy-worker`)**: processo asincrono (scalabile orizzontalmente con più repliche) che preleva i job dalla coda SQLite e scarica i file completi su disco locale.
-3. **Database SQLite (`var/db/cache.sqlite`)**: gestisce gli ingressi in cache, lo stato dei download (queued, downloading, ready, failed), i job di prefetch e la cronologia delle riproduzioni.
+3. **Database SQLite (`var/db/cache.sqlite`)**: gestisce gli ingressi in cache, lo stato dei download (queued, downloading, ready, failed) e i job di prefetch.
 4. **Volume di Storage (`var/cache/`)**: directory in cui risiedono i file multimediali scaricati pronti per la riproduzione istantanea.
 
 ---
 
-## 🖥 Web Dashboard (Media Hub)
+## 🌐 Superficie HTTP
 
-Accedendo con browser a `https://<tuo-dominio>/dashboard/index` (protetta da Basic Auth) è disponibile un'interfaccia completa:
+L'applicazione espone solo le rotte Stremio, il redirect di riproduzione, il serving della cache e l'health check; tutto il resto risponde `404`.
 
-1. **Control Center (`/dashboard/index`)**:
-   - **Hero Card Ultima Riproduzione**: visualizza il titolo, stagione, episodio, poster e stato di caching del contenuto in riproduzione o riprodotto di recente, con tasti per aprirlo su Stremio o gestirne i flussi.
-   - **Widget Storage & Sistema**: utilizzo dello spazio cache su disco rispetto al limite configurato, contatore download attivi e stato di connessione a TorrServer.
-   - **Download Attivi in Corso**: tabella live che mostra i download in esecuzione con titolo dell'opera, tag stagione/episodio (es. `S01E02`), nome del file torrent, percentuale di avanzamento e velocità in KB/s o MB/s.
-   - **Riprodotti di Recente**: carosello/griglia con i titoli visualizzati di recente.
-
-2. **Libreria Titoli (`/dashboard/library`)**:
-   - Catalogo delle serie TV e dei film visti o messi in cache.
-   - Badge con numero di episodi pronti in cache locale e link diretto a Stremio.
-
-3. **Esplora & Cerca (`/dashboard/browser`)**:
-   - Ricerca universale basata su TMDB per qualsiasi film o serie TV.
-   - **Scheda Dettaglio Serie**:
-     - Selettore delle stagioni tramite menu a tendina dinamico (es. *Stagione 1 (10 episodi)*).
-     - Lista ricca degli episodi contenente: miniatura 16:9 con skeleton loader, numero episodio (`E1`, `E2`), titolo dell'episodio, data di uscita e sinossi completa.
-     - Indicatore in tempo reale dello stato in cache per ciascun episodio (`Pronto`, `In Download`, `In Coda`, `Non in cache`).
-     - Pulsanti per caricare i flussi, avviare il caching del singolo episodio con un click, o mettere in cache l'intera stagione.
-
-4. **Archivio Download & Cache (`/dashboard/cache-items`)**:
-   - Elenco completo di tutti i file presenti in cache locale o in coda di download.
-   - Mostra in evidenza il **Titolo del Media** e il relativo contrassegno **Stagione / Episodio** (con link rapido alla scheda dell'opera), oltre al nome della release torrent sottostante.
-   - Filtri rapidi per stato (*Tutti i File*, *In Download / Coda*, *Pronti in Cache*, *Errori*).
-   - Ricerca istantanea testuale per nome media, titolo release o infohash.
-   - Possibilità di eliminare singoli file dalla cache per liberare spazio.
-
-5. **Dettaglio Singolo Elemento Cache (`/dashboard/cache-entry/{infohash}/{index}`)**:
-   - Scheda tecnica approfondita con infohash, file index, percorsi fisici, timestamp di creazione e completamento, dimensione totale e scaricata, e link diretto alla scheda del media.
+| Metodo | Rotta | Descrizione |
+|---|---|---|
+| GET | `/manifest.json` | Manifest dell'addon Stremio |
+| GET | `/catalog/{type}/{id}.json` | Catalogo inoltrato all'addon upstream |
+| GET | `/meta/{type}/{id}.json` | Metadati inoltrati all'addon upstream |
+| GET | `/stream/{type}/{id}.json` | Flussi riscritti verso TorrServer/cache locale |
+| GET | `/subtitles/{type}/{id}.json` | Sottotitoli inoltrati all'addon upstream |
+| GET, HEAD | `/play` | Redirect (307) al file in cache locale o a TorrServer; accoda il download e il prefetch dell'episodio successivo |
+| GET, HEAD | `/cache/{infohash}/{index}` | Serving del file in cache locale, protetto da token firmato (`expires`, `token`) |
+| GET | `/health` | Health check (`{"status":"ok"}`) |
 
 ---
 
@@ -124,9 +107,6 @@ Le variabili possono essere impostate in un file `.env` o iniettate via containe
 | `CACHE_BASE_URL` | `$PUBLIC_BASE_URL` | URL base per il serving dei file in cache (può coincidere con `PUBLIC_BASE_URL` o essere un IP LAN) |
 | `APP_SECRET` | *Richiesto* | Chiave segreta per la firma crittografica HMAC dei token di riproduzione della cache |
 | `CACHE_TOKEN_TTL_SECONDS` | `259200` (72h) | Durata di validità dei link generati per i file in cache |
-| `DASHBOARD_BASIC_AUTH_USER` | `admin` | Nome utente per l'accesso alla Dashboard Web |
-| `DASHBOARD_BASIC_AUTH_PASSWORD` | - | Password per l'accesso alla Dashboard Web |
-| `TMDB_API_KEY` | - | Chiave API di TheMovieDatabase (necessaria per la ricerca e le sinossi degli episodi) |
 | `TORRSERVER_BASE_URL` | `http://localhost:8090` | URL pubblico/esterno di TorrServer |
 | `TORRSERVER_INTERNAL_URL` | `$TORRSERVER_BASE_URL` | URL di rete interna Docker per raggiungere TorrServer (es. `http://torrserver:8090`) |
 | `TORRSERVER_BASIC_AUTH_USER` | - | Utente autenticazione TorrServer (opzionale) |
@@ -207,7 +187,7 @@ Il deployment del proxy è completamente automatizzato tramite il repository **A
 2. Effettua il clone o il pull del repository Git dal branch `master`.
 3. Compila e distribuisce i template:
    - `docker-compose.override.yml.j2`: monta i percorsi permanenti di cache e database e configura i container.
-   - `.env.j2`: inietta i secret (password, API key TMDB, URL TorrServer e MediaFlow).
+   - `.env.j2`: inietta i secret (password, URL TorrServer e MediaFlow).
 4. Avvia e ricrea lo stack Docker Compose tramite `community.docker.docker_compose_v2`, scalando automaticamente i worker in background in base alla variabile `stremio_http_proxy_worker_replicas`.
 
 ### Comando per il Deployment:
@@ -226,8 +206,7 @@ L'esecuzione applicherà tutte le ultime modifiche del codice, ricompilerà le i
 ## 📺 Integrazione con Stremio
 
 1. **Ottenere il Link del Manifest**:
-   - Apri la dashboard all'indirizzo pubblico configurato (es. `https://stremio-http-proxy.example.com/dashboard/index`).
-   - Nella barra superiore, clicca sul pulsante **"Installa su Stremio"**, oppure copia direttamente l'URL del manifest:
+   - Usa l'URL del manifest all'indirizzo pubblico configurato:
      ```text
      https://stremio-http-proxy.example.com/manifest.json
      ```
