@@ -1,0 +1,27 @@
+# betterleaks configuration for stremio-http-proxy.
+# Used by scripts/scan_secrets.sh (staged diff by default, --all for history).
+# Default rules stay active; only recurring false positives are filtered.
+
+# Test fixtures and env templates hold placeholder credentials by design
+# ("secret", "proxy_password", ...). Real secrets accidentally staged in any
+# other path are reported.
+prefilter = '''
+matchesAny(attributes["path"] ?? "", [
+  `(^|/)tests/`,
+  `(^|/)[.]env[.]example$`,
+  `(^|/)docker-compose[.]override[.]yml$`
+])
+'''
+
+# Historical false positives (already in git history, cannot be removed):
+# - dummy 32-hex API keys in the removed test_tmdb*.py scripts;
+# - docs/plans examples with placeholder passwords ("mypassword123",
+#   "api_password").
+filter = '''
+(finding["rule_id"] == "generic-api-key"
+  && matchesAny(attributes["path"] ?? "", [`(^|/)test_tmdb(_local)?[.]py$`]))
+|| containsAny(finding["secret"], ["mypassword123", "api_password"])
+'''
+
+[extend]
+useDefault = true

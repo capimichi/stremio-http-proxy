@@ -4,16 +4,22 @@ import os
 from dotenv import load_dotenv
 from injector import Injector
 
+from celery import Celery
+from celery.signals import after_setup_logger, after_setup_task_logger
+
 from stremio_http_proxy.client.qbittorrent_client import QbittorrentClient
 from stremio_http_proxy.client.tmdb_client import TMDBClient
 from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.client.upstream_client import UpstreamClient
 from stremio_http_proxy.client.upstream_cached_client import UpstreamCachedClient
 from stremio_http_proxy.command.serve_command import ServeCommand
+from stremio_http_proxy.config.celery_config import CeleryConfig
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.db_manager import DbManager
 from stremio_http_proxy.manager.jinja_manager import JinjaManager
+from stremio_http_proxy.manager.job_queue_manager import JobQueueManager
+from stremio_http_proxy.model.torrent_timings import TorrentTimings
 from stremio_http_proxy.manager.media_asset_manager import MediaAssetManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 
@@ -46,6 +52,7 @@ from stremio_http_proxy.task.optimize_media_task import OptimizeMediaTask
 from stremio_http_proxy.task.download_media_task import DownloadMediaTask
 from stremio_http_proxy.task.cleanup_cache_task import CleanupCacheTask
 from stremio_http_proxy.task.qbittorrent_sync_task import QbittorrentSyncTask
+from stremio_http_proxy.task_names import TASK_QUEUE
 from stremio_http_proxy.service.torrent_download_service import TorrentDownloadService
 from stremio_http_proxy.controller.playback_controller import PlaybackController
 
@@ -64,6 +71,7 @@ class DefaultContainer:
         load_dotenv()
         self._init_variables()
         self._init_logging()
+        self._init_celery()
         self._init_bindings()
 
     def get(self, key):
@@ -122,6 +130,11 @@ class DefaultContainer:
         self.redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
         self.upstream_cache_enabled = os.environ.get("UPSTREAM_CACHE_ENABLED", "true").lower() == "true"
         self.upstream_cache_ttl_seconds = int(os.environ.get("UPSTREAM_CACHE_TTL_SECONDS", "172800"))
+        self.celery_broker_url = os.environ.get("CELERY_BROKER_URL", self.redis_url)
+        self.celery_result_backend = os.environ.get("CELERY_RESULT_BACKEND", self.redis_url)
+        self.timezone = os.environ.get("TIMEZONE", "Europe/Rome")
+        self.celery_connection_timeout = float(os.environ.get("CELERY_CONNECTION_TIMEOUT_SECONDS", "2"))
+        self.celery_socket_timeout = float(os.environ.get("CELERY_SOCKET_TIMEOUT_SECONDS", "10"))
         self.celery_task_time_limit = int(os.environ.get("CELERY_TASK_TIME_LIMIT", "7200"))
         self.celery_task_soft_time_limit = int(os.environ.get("CELERY_TASK_SOFT_TIME_LIMIT", "7000"))
         self.celery_visibility_timeout = int(os.environ.get("CELERY_VISIBILITY_TIMEOUT", "14400"))
@@ -145,7 +158,103 @@ class DefaultContainer:
     def _init_logging(self) -> None:
         logging.basicConfig(level=getattr(logging, self.log_level.upper(), logging.INFO))
 
+    # Task modules loaded by the worker. Explicit on purpose: the task names in
+    # task_names.py are not module paths.
+    CELERY_TASK_MODULES = (
+        "stremio_http_proxy.task.download_media_task",
+        "stremio_http_proxy.task.optimize_media_task",
+        "stremio_http_proxy.task.fetch_media_task",
+        "stremio_http_proxy.task.fetch_next_episode_task",
+        "stremio_http_proxy.task.enrich_media_metadata_task",
+        "stremio_http_proxy.task.cleanup_cache_task",
+        "stremio_http_proxy.task.qbittorrent_sync_task",
+    )
+
+    def _init_celery(self) -> None:
+        self.celery_config = CeleryConfig(
+            app_name=self.app_name,
+            broker_url=self.celery_broker_url,
+            result_backend=self.celery_result_backend,
+            timezone=self.timezone,
+            task_time_limit=self.celery_task_time_limit,
+            task_soft_time_limit=self.celery_task_soft_time_limit,
+            visibility_timeout=self.celery_visibility_timeout,
+            broker_connection_timeout=self.celery_connection_timeout,
+            socket_connect_timeout=self.celery_connection_timeout,
+            socket_timeout=self.celery_socket_timeout,
+            redis_socket_connect_timeout=self.celery_connection_timeout,
+            redis_socket_timeout=self.celery_socket_timeout,
+        )
+        cfg = self.celery_config
+        self.celery_app = Celery(
+            cfg.app_name,
+            broker=cfg.broker_url,
+            backend=cfg.result_backend,
+            include=list(self.CELERY_TASK_MODULES),
+        )
+        self.celery_app.conf.update(
+            task_default_queue="default",
+            task_serializer="json",
+            accept_content=["json"],
+            result_serializer="json",
+            timezone=cfg.timezone,
+            enable_utc=True,
+            task_acks_late=True,
+            worker_prefetch_multiplier=1,
+            task_time_limit=cfg.task_time_limit,
+            task_soft_time_limit=cfg.task_soft_time_limit,
+            task_publish_retry=False,
+            broker_connection_timeout=cfg.broker_connection_timeout,
+            broker_connection_retry=False,
+            # retries on startup are governed by the dedicated flag; the worker
+            # and beat roots re-enable connection retry for the daemon
+            broker_connection_retry_on_startup=False,
+            broker_connection_max_retries=0,
+            broker_transport_options={
+                "visibility_timeout": cfg.visibility_timeout,
+                "socket_connect_timeout": cfg.socket_connect_timeout,
+                "socket_timeout": cfg.socket_timeout,
+            },
+            redis_socket_connect_timeout=cfg.redis_socket_connect_timeout,
+            redis_socket_timeout=cfg.redis_socket_timeout,
+            task_routes={name: {"queue": queue} for name, queue in TASK_QUEUE.items()},
+        )
+        self.celery_app.set_default()
+        self._connect_celery_logging()
+        self.job_queue_manager = JobQueueManager(self.celery_app)
+
+    def _connect_celery_logging(self) -> None:
+        log_dir = self.log_dir
+
+        def setup_celery_file_logging(logger=None, **kwargs):
+            if logger is None:
+                return
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.abspath(os.path.join(log_dir, "celery.log"))
+            has_file = any(
+                isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None) == log_path
+                for h in logger.handlers
+            )
+            if not has_file:
+                fh = logging.FileHandler(log_path, mode="a")
+                fh.setFormatter(
+                    logging.Formatter(
+                        fmt="%(asctime)s %(name)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S",
+                    )
+                )
+                logger.addHandler(fh)
+
+        for signal in (after_setup_logger, after_setup_task_logger):
+            signal.connect(
+                setup_celery_file_logging,
+                weak=False,
+                dispatch_uid=f"stremio_celery_file_logging:{log_dir}",
+            )
+
     def _init_bindings(self) -> None:
+        celery_app = self.celery_app
+        job_queue_manager = self.job_queue_manager
         logger_factory = LoggerFactory(self.log_dir, self.log_level)
         redis_cache_manager = RedisCacheManager(
             redis_url=self.redis_url,
@@ -210,6 +319,7 @@ class DefaultContainer:
             media_item_repository=media_item_repository,
             tmdb_client=tmdb_client,
             logger_factory=logger_factory,
+            job_queue=self.job_queue_manager,
         )
         media_asset_manager = MediaAssetManager(self.media_dir, logger_factory)
         content_browser_service = ContentBrowserService(
@@ -225,6 +335,7 @@ class DefaultContainer:
             self.download_max_attempts,
             self.cache_enabled,
             media_metadata_service=media_metadata_service,
+            job_queue=self.job_queue_manager,
         )
         next_episode_prefetch_service = NextEpisodePrefetchService(
             upstream_client=upstream_client,
@@ -237,6 +348,7 @@ class DefaultContainer:
             file_resolver_service=file_resolver_service,
             redis_cache_manager=redis_cache_manager,
             race_candidates=self.torrent_race_candidates,
+            job_queue=self.job_queue_manager,
         )
         qbittorrent_client = QbittorrentClient(
             self.qbittorrent_url,
@@ -254,12 +366,15 @@ class DefaultContainer:
             save_path=self.qbittorrent_save_path,
             downloads_path=self.qbittorrent_downloads_path,
             hardlink_base=self.cache_hardlink_base,
-            stall_seconds=self.qbittorrent_stall_seconds,
-            metadata_timeout_seconds=self.qbittorrent_metadata_timeout_seconds,
-            metadata_wait_seconds=self.qbittorrent_metadata_wait_seconds,
-            orphan_grace_seconds=self.qbittorrent_orphan_grace_seconds,
-            race_target=self.prefetch_target_completed_per_episode,
+            timings=TorrentTimings(
+                stall_seconds=self.qbittorrent_stall_seconds,
+                metadata_timeout_seconds=self.qbittorrent_metadata_timeout_seconds,
+                metadata_wait_seconds=self.qbittorrent_metadata_wait_seconds,
+                orphan_grace_seconds=self.qbittorrent_orphan_grace_seconds,
+                race_target=self.prefetch_target_completed_per_episode,
+            ),
             next_episode_prefetch_service=next_episode_prefetch_service,
+            job_queue=self.job_queue_manager,
         )
 
         task_registry = TaskRegistry()
@@ -323,44 +438,55 @@ class DefaultContainer:
             next_episode_prefetch_service=next_episode_prefetch_service,
             media_repository=media_repository,
             media_metadata_service=media_metadata_service,
+            job_queue=self.job_queue_manager,
         )
         hub_controller = HubController(hub_service, basic_auth_service)
         serve_command = ServeCommand(self.api_host, self.api_port)
 
-        self.injector.binder.bind(LoggerFactory, to=logger_factory)
-        self.injector.binder.bind(RedisCacheManager, to=redis_cache_manager)
-        self.injector.binder.bind(TorrServerClient, to=torrserver_client)
-        self.injector.binder.bind(FileResolverService, to=file_resolver_service)
-        self.injector.binder.bind(UpstreamClient, to=upstream_client)
-        self.injector.binder.bind(StreamRewriteService, to=stream_rewrite_service)
-        self.injector.binder.bind(DbManager, to=db_manager)
-        self.injector.binder.bind(CacheManager, to=cache_manager)
-        self.injector.binder.bind(BasicAuthService, to=basic_auth_service)
-        self.injector.binder.bind(CacheTokenService, to=cache_token_service)
-        self.injector.binder.bind(CacheService, to=cache_service)
-        self.injector.binder.bind(DownloadQueueService, to=download_queue_service)
-        self.injector.binder.bind(DashboardService, to=dashboard_service)
-        self.injector.binder.bind(TaskRegistry, to=task_registry)
-        self.injector.binder.bind(NextEpisodePrefetchService, to=next_episode_prefetch_service)
-        self.injector.binder.bind(PlaybackHistoryRepository, to=playback_history_repository)
-        self.injector.binder.bind(MediaRepository, to=media_repository)
-        self.injector.binder.bind(MediaItemRepository, to=media_item_repository)
-        self.injector.binder.bind(MediaMetadataService, to=media_metadata_service)
-        self.injector.binder.bind(PlaybackController, to=playback_controller)
-        self.injector.binder.bind(HubService, to=hub_service)
-        self.injector.binder.bind(HubController, to=hub_controller)
-        self.injector.binder.bind(MediaAssetManager, to=media_asset_manager)
-        self.injector.binder.bind(TMDBClient, to=tmdb_client)
-        self.injector.binder.bind(ContentBrowserService, to=content_browser_service)
-        self.injector.binder.bind(DownloadMediaTask, to=download_media_task)
-        self.injector.binder.bind(CleanupCacheTask, to=cleanup_cache_task)
-        self.injector.binder.bind(QbittorrentSyncTask, to=qbittorrent_sync_task)
-        self.injector.binder.bind(TorrentDownloadService, to=torrent_download_service)
-        self.injector.binder.bind(QbittorrentClient, to=qbittorrent_client)
-        self.injector.binder.bind(OptimizeMediaTask, to=optimize_media_task)
-        self.injector.binder.bind(FetchMediaTask, to=fetch_media_task)
-        self.injector.binder.bind(FetchNextEpisodeTask, to=fetch_next_episode_task)
-        self.injector.binder.bind(EnrichMediaMetadataTask, to=enrich_media_metadata_task)
-        self.injector.binder.bind(JinjaManager, to=jinja_manager)
-        self.injector.binder.bind(ServeCommand, to=serve_command)
+        self._bind_local_instances(locals())
 
+    # (type key, local variable name) bound to the injector after construction
+    BINDINGS = (
+        (LoggerFactory, "logger_factory"),
+        (RedisCacheManager, "redis_cache_manager"),
+        (TorrServerClient, "torrserver_client"),
+        (FileResolverService, "file_resolver_service"),
+        (UpstreamClient, "upstream_client"),
+        (StreamRewriteService, "stream_rewrite_service"),
+        (DbManager, "db_manager"),
+        (CacheManager, "cache_manager"),
+        (BasicAuthService, "basic_auth_service"),
+        (CacheTokenService, "cache_token_service"),
+        (CacheService, "cache_service"),
+        (DownloadQueueService, "download_queue_service"),
+        (DashboardService, "dashboard_service"),
+        (TaskRegistry, "task_registry"),
+        (NextEpisodePrefetchService, "next_episode_prefetch_service"),
+        (PlaybackHistoryRepository, "playback_history_repository"),
+        (MediaRepository, "media_repository"),
+        (MediaItemRepository, "media_item_repository"),
+        (MediaMetadataService, "media_metadata_service"),
+        (PlaybackController, "playback_controller"),
+        (HubService, "hub_service"),
+        (HubController, "hub_controller"),
+        (MediaAssetManager, "media_asset_manager"),
+        (TMDBClient, "tmdb_client"),
+        (ContentBrowserService, "content_browser_service"),
+        (DownloadMediaTask, "download_media_task"),
+        (CleanupCacheTask, "cleanup_cache_task"),
+        (QbittorrentSyncTask, "qbittorrent_sync_task"),
+        (TorrentDownloadService, "torrent_download_service"),
+        (QbittorrentClient, "qbittorrent_client"),
+        (OptimizeMediaTask, "optimize_media_task"),
+        (FetchMediaTask, "fetch_media_task"),
+        (FetchNextEpisodeTask, "fetch_next_episode_task"),
+        (EnrichMediaMetadataTask, "enrich_media_metadata_task"),
+        (JinjaManager, "jinja_manager"),
+        (ServeCommand, "serve_command"),
+        (Celery, "celery_app"),
+        (JobQueueManager, "job_queue_manager"),
+    )
+
+    def _bind_local_instances(self, scope: dict[str, object]) -> None:
+        for key, name in self.BINDINGS:
+            self.injector.binder.bind(key, to=scope[name])

@@ -12,13 +12,14 @@ from stremio_http_proxy.logger.logger_factory import LoggerFactory
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.task.abstract_task import AbstractTask
+from stremio_http_proxy.task_names import OPTIMIZE_MEDIA_TASK
 
 
 COMPATIBLE_EXTENSIONS = {"mp4", "mkv", "webm"}
 
 
 class OptimizeMediaTask(AbstractTask):
-    task_name = "stremio_http_proxy.task.optimize_media_task"
+    task_name = OPTIMIZE_MEDIA_TASK
     name = "optimize_media"
 
     OPTIMIZE_LOCK_KEY_PREFIX = "optimize:lock"
@@ -495,7 +496,7 @@ class OptimizeMediaTask(AbstractTask):
             return False
 
 
-@shared_task(name="stremio_http_proxy.task.optimize_media_task", bind=True, max_retries=2)
+@shared_task(name=OPTIMIZE_MEDIA_TASK, bind=True, max_retries=2)
 def optimize_media_task(self, cache_key: str):
     from stremio_http_proxy.container.default_container import DefaultContainer
 

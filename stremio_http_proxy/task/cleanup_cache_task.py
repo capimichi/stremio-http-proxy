@@ -5,12 +5,13 @@ from injector import inject
 
 from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.task.abstract_task import AbstractPeriodicTask
+from stremio_http_proxy.task_names import CLEANUP_CACHE_TASK
 
 logger = logging.getLogger(__name__)
 
 
 class CleanupCacheTask(AbstractPeriodicTask):
-    task_name = "stremio_http_proxy.task.cleanup_cache_task"
+    task_name = CLEANUP_CACHE_TASK
     name = "cleanup_cache"
 
     @inject
@@ -32,7 +33,7 @@ class CleanupCacheTask(AbstractPeriodicTask):
             return False
 
 
-@shared_task(name="stremio_http_proxy.task.cleanup_cache_task", bind=True, max_retries=1)
+@shared_task(name=CLEANUP_CACHE_TASK, bind=True, max_retries=1)
 def cleanup_cache_task(self):
     from stremio_http_proxy.container.default_container import DefaultContainer
 

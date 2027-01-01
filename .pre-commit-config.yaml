@@ -1,0 +1,55 @@
+# Local quality gates (no hosted CI). Standard: ~/.local/share/code-standards/
+#   pre-commit install                  # enable the hooks in this clone
+#   pre-commit run --all-files          # full run, everything
+#   git push                            # triggers the pre-push stage
+# Slow/heavy checks (lizard, jscpd, vulture, full tests) run at pre-push and
+# in the manual full run, not at pre-commit.
+
+repos:
+  - repo: local
+    hooks:
+      # ---- pre-commit: fast, staged files only ----
+      - id: ruff
+        name: ruff (lint, changed files)
+        entry: ruff check
+        language: system
+        types: [python]
+        require_serial: true
+
+      - id: betterleaks
+        name: betterleaks (secrets in staged diff)
+        entry: scripts/scan_secrets.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: boundaries
+        name: layer boundaries (changed files)
+        entry: .venv/bin/python scripts/check_boundaries.py
+        language: system
+        types: [python]
+
+      # ---- pre-push: full repo, ratcheted ----
+      - id: architecture
+        name: architecture tests
+        entry: .venv/bin/python -m pytest tests/architecture -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: tests
+        name: unit tests
+        entry: .venv/bin/python -m pytest -q
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
+      - id: size-gate
+        name: size / complexity / duplication (ratchet)
+        entry: scripts/check_size.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

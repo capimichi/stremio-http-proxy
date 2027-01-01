@@ -25,7 +25,11 @@ def media_item_repo(db_manager):
 def metadata_service(media_repo, media_item_repo, tmp_path):
     logger_factory = LoggerFactory(str(tmp_path / "logs"))
     tmdb_client = TMDBClient(api_key=None)
-    return MediaMetadataService(media_repo, media_item_repo, tmdb_client, logger_factory)
+    from tests.fakes.job_queue import FakeJobQueue
+
+    service = MediaMetadataService(media_repo, media_item_repo, tmdb_client, logger_factory)
+    service.job_queue = FakeJobQueue()
+    return service
 
 
 def test_media_repository_upsert_and_get(media_repo, media_item_repo):
@@ -160,16 +164,12 @@ def test_media_repository_get_and_ensure_by_content_id_series(media_item_repo, m
 
 
 def test_media_metadata_service_schedule_enrichment(metadata_service):
-    from unittest.mock import patch
+    # 1. Queue available
+    metadata_service._schedule_enrichment(media_id=1, imdb_id="tt123", media_type="movie")
+    assert metadata_service.job_queue.calls == [
+        ("enrich_media_metadata", (1, "tt123", "movie", None), {}),
+    ]
 
-    # 1. Celery available
-    with patch("stremio_http_proxy.task.enrich_media_metadata_task.enrich_media_metadata_task.apply_async") as mock_celery:
-        metadata_service._schedule_enrichment(media_id=1, imdb_id="tt123", media_type="movie")
-        mock_celery.assert_called_once_with(
-            kwargs={"media_id": 1, "imdb_id": "tt123", "media_type": "movie", "season": None},
-            queue="default",
-        )
-
-    # 2. Celery fails -> falls back gracefully
-    with patch("stremio_http_proxy.task.enrich_media_metadata_task.enrich_media_metadata_task.apply_async", side_effect=Exception("celery down")):
-        metadata_service._schedule_enrichment(media_id=2, imdb_id="tt456", media_type="series", season=3)
+    # 2. Queue down -> falls back gracefully (no exception)
+    metadata_service.job_queue.failing = True
+    metadata_service._schedule_enrichment(media_id=2, imdb_id="tt456", media_type="series", season=3)

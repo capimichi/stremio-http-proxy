@@ -15,6 +15,8 @@ from stremio_http_proxy.client.torrserver_client import TorrServerClient
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.enum.qbittorrent_ownership_enum import QbittorrentOwnershipEnum
 from stremio_http_proxy.enum.qbittorrent_state_enum import QbittorrentStateEnum
+from stremio_http_proxy.manager.job_queue_manager import JobQueueError, JobQueueManager
+from stremio_http_proxy.model.torrent_timings import TorrentTimings
 from stremio_http_proxy.helper.file_match_helper import (
     build_file_target,
     rank_torrent_files,
@@ -48,16 +50,6 @@ def group_tag(race_group: str, category: str = "stremio-proxy") -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._:-]+", "_", race_group)[:64]
     digest = hashlib.sha1(race_group.encode("utf-8")).hexdigest()[:8]
     return f"sp-g:{category}:{sanitized}-{digest}"
-
-
-def _enqueue_optimize(cache_key: str) -> bool:
-    try:
-        from stremio_http_proxy.task.optimize_media_task import optimize_media_task
-
-        optimize_media_task.apply_async(args=[cache_key], queue="transcode")
-        return True
-    except Exception:
-        return False
 
 
 def to_file_stats(files: list[QbittorrentFile]) -> list[dict]:
@@ -94,12 +86,9 @@ class TorrentDownloadService:
         save_path: str = "/downloads/stremio-proxy",
         downloads_path: str = "/downloads",
         hardlink_base: str | None = None,
-        stall_seconds: int = 600,
-        metadata_timeout_seconds: int = 300,
-        metadata_wait_seconds: int = 5,
-        orphan_grace_seconds: int = 600,
-        race_target: int = 1,
+        timings: TorrentTimings | None = None,
         next_episode_prefetch_service=None,
+        job_queue: JobQueueManager | None = None,
     ):
         self.qbittorrent_client = qbittorrent_client
         self.cache_manager = cache_manager
@@ -109,13 +98,25 @@ class TorrentDownloadService:
         self.save_path = save_path
         self.downloads_path = downloads_path
         self.hardlink_base = hardlink_base
-        self.stall_seconds = stall_seconds
-        self.metadata_timeout_seconds = metadata_timeout_seconds
-        self.metadata_wait_seconds = metadata_wait_seconds
-        self.orphan_grace_seconds = orphan_grace_seconds
-        self.race_target = race_target
+        self.timings = timings or TorrentTimings()
         self.next_episode_prefetch_service = next_episode_prefetch_service
+        self.job_queue = job_queue
         self.logger = logger_factory.get_logger("stremio_http_proxy.torrent_download", "torrent_download.log")
+
+    def request_optimization(self, cache_key: str, size_bytes: int) -> bool:
+        """Enqueue optimization of a completed download; fall back to READY when the queue is down."""
+        try:
+            if self.job_queue is None:
+                raise JobQueueError("job queue not configured")
+            self.job_queue.enqueue_optimize(cache_key)
+            self.logger.info("Enqueued optimization for %s", cache_key)
+            return True
+        except JobQueueError as exc:
+            self.logger.warning(
+                "Failed to dispatch optimization for %s: %s; falling back to ready", cache_key, exc
+            )
+            self.cache_manager.mark_ready(cache_key, size_bytes)
+            return False
 
     @property
     def tag_owned(self) -> str:
@@ -321,7 +322,7 @@ class TorrentDownloadService:
         return ("bytes", content)
 
     async def _wait_for_metadata(self, infohash: str) -> QbittorrentTorrent | None:
-        deadline = time.monotonic() + max(0, self.metadata_wait_seconds)
+        deadline = time.monotonic() + max(0, self.timings.metadata_wait_seconds)
         while True:
             torrent = await self._get_torrent(infohash)
             if torrent is not None and torrent.has_metadata:
@@ -579,7 +580,7 @@ class TorrentDownloadService:
 
         if not torrent.has_metadata:
             started = entry.claimed_at or entry.created_at or now
-            if now - started > self.metadata_timeout_seconds:
+            if now - started > self.timings.metadata_timeout_seconds:
                 if self.cache_manager.try_mark_failed(
                     cache_key, "timeout metadati qBittorrent", attempt=entry.attempt
                 ):
@@ -657,7 +658,7 @@ class TorrentDownloadService:
         )
         if state.is_downloading_activity():
             last = entry.last_progress_at or entry.claimed_at or entry.created_at or now
-            if now - last > self.stall_seconds:
+            if now - last > self.timings.stall_seconds:
                 await self._fail_and_release(entry, qhash, by_hash, "stallo download qBittorrent")
 
     async def _fail_and_release(
@@ -731,7 +732,11 @@ class TorrentDownloadService:
             await self._release_entry(cancelled, qhash, by_hash)
             self.cache_manager.clear_qb_mapping(cache_key)
             return
-        if not _enqueue_optimize(cache_key):
+        try:
+            if self.job_queue is None:
+                raise JobQueueError("job queue not configured")
+            self.job_queue.enqueue_optimize(cache_key)
+        except JobQueueError:
             self.cache_manager.mark_ready(cache_key, size)
         if file.priority > 0 and (
             owner == QbittorrentOwnershipEnum.OWNED
@@ -740,7 +745,7 @@ class TorrentDownloadService:
             await self.qbittorrent_client.set_file_priorities(qhash, [file.index], 0)
         await self._maybe_delete_or_detag(qhash, torrent, entry.infohash or "")
         if entry.race_group and (
-            self.cache_manager.count_ready_or_optimizing_for_race_group(entry.race_group) >= self.race_target
+            self.cache_manager.count_ready_or_optimizing_for_race_group(entry.race_group) >= self.timings.race_target
         ):
             await self._cancel_group_losers(entry.race_group, cache_key)
 
@@ -829,7 +834,7 @@ class TorrentDownloadService:
                 active = self.cache_manager.list_active_entries_by_infohash(torrent.match_key)
                 if active:
                     continue
-                if now - (torrent.added_on or 0) <= self.orphan_grace_seconds:
+                if now - (torrent.added_on or 0) <= self.timings.orphan_grace_seconds:
                     continue
                 if self.tag_owned in torrent.tags:
                     await self.qbittorrent_client.delete(torrent.hash, delete_files=True)

@@ -42,3 +42,39 @@ include = ["stremio_http_proxy*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "C901", "PLR0912", "PLR0913", "PLR0915"]
+
+# Ratchet limits: equal to the worst current value (measured 2027-01-01, see
+# baseline.md). Nothing regresses; lower toward the targets (60 lines, CCN 12,
+# 5 params) as the code is cleaned up.
+[tool.ruff.lint.mccabe]
+max-complexity = 31
+
+[tool.ruff.lint.pylint]
+max-args = 16
+max-branches = 33
+max-statements = 88
+
+# Pre-existing lint debt, one entry per file (baseline.md). Remove a code from
+# a file when it is fixed; never add new entries.
+[tool.ruff.lint.per-file-ignores]
+"stremio_http_proxy/api.py" = ["E402"]
+"stremio_http_proxy/controller/browser_controller.py" = ["F401"]
+"stremio_http_proxy/service/hub_service.py" = ["E701"]
+"stremio_http_proxy/service/media_metadata_service.py" = ["F401"]
+"stremio_http_proxy/service/torrent_download_service.py" = ["F401"]
+"tests/test_browser_controller.py" = ["F401"]
+"tests/test_cache_manager.py" = ["E401", "E702"]
+"tests/test_dashboard_controller.py" = ["F401"]
+"tests/test_default_container.py" = ["E402", "F401"]
+"tests/test_hub_service.py" = ["F401", "F841"]
+"tests/test_qbittorrent_sync_task.py" = ["F401"]
+"tests/test_stream_rewrite_service.py" = ["F541", "F841"]
+"tests/test_torrent_download_service.py" = ["E702", "F841"]
+"tests/test_upstream_cached_client.py" = ["F401"]
+"vulture_whitelist.py" = ["F821"]

@@ -5,10 +5,11 @@ from injector import inject
 
 from stremio_http_proxy.service.next_episode_prefetch_service import NextEpisodePrefetchService
 from stremio_http_proxy.task.abstract_task import AbstractTask
+from stremio_http_proxy.task_names import FETCH_NEXT_EPISODE_TASK
 
 
 class FetchNextEpisodeTask(AbstractTask):
-    task_name = "stremio_http_proxy.task.fetch_next_episode_task"
+    task_name = FETCH_NEXT_EPISODE_TASK
     name = "fetch_next_episode"
 
     @inject
@@ -32,7 +33,7 @@ class FetchNextEpisodeTask(AbstractTask):
         return await self.prefetch_service.enqueue_next_episode(content_type, content_id, category)
 
 
-@shared_task(name="stremio_http_proxy.task.fetch_next_episode_task", bind=True, max_retries=2)
+@shared_task(name=FETCH_NEXT_EPISODE_TASK, bind=True, max_retries=2)
 def fetch_next_episode_task(self, content_type: str, content_id: str, category: str | None = None):
     from stremio_http_proxy.container.default_container import DefaultContainer
 

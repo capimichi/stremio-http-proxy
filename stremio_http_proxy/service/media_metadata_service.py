@@ -7,6 +7,7 @@ from stremio_http_proxy.client.tmdb_client import TMDBClient
 from stremio_http_proxy.entity.media import Media
 from stremio_http_proxy.entity.media_item import MediaItem
 from stremio_http_proxy.logger.logger_factory import LoggerFactory
+from stremio_http_proxy.manager.job_queue_manager import JobQueueError, JobQueueManager
 from stremio_http_proxy.repository.media_repository import MediaRepository
 from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
 from stremio_http_proxy.helper.content_id_helper import parse_content_id
@@ -20,11 +21,13 @@ class MediaMetadataService:
         media_item_repository: MediaItemRepository,
         tmdb_client: TMDBClient,
         logger_factory: LoggerFactory,
+        job_queue: JobQueueManager | None = None,
     ):
         self.media_repository = media_repository
         self.media_item_repository = media_item_repository
         self.tmdb_client = tmdb_client
         self.logger = logger_factory.get_logger("stremio_http_proxy.media_metadata", "media_metadata.log")
+        self.job_queue = job_queue
 
     def clean_raw_title(self, raw_title: str | None) -> str:
         """
@@ -79,20 +82,17 @@ class MediaMetadataService:
     def _schedule_enrichment(
         self, media_id: int, imdb_id: str | None, media_type: str, season: int | None = None
     ) -> None:
-        try:
-            from stremio_http_proxy.task.enrich_media_metadata_task import enrich_media_metadata_task
-            enrich_media_metadata_task.apply_async(
-                kwargs={
-                    "media_id": media_id,
-                    "imdb_id": imdb_id,
-                    "media_type": media_type,
-                    "season": season,
-                },
-                queue="default",
-            )
-            return
-        except Exception:
-            pass
+        if self.job_queue is not None:
+            try:
+                self.job_queue.enqueue_enrich_media_metadata(
+                    media_id=media_id,
+                    imdb_id=imdb_id,
+                    media_type=media_type,
+                    season=season,
+                )
+                return
+            except JobQueueError as exc:
+                self.logger.warning("Queue unavailable, enriching inline: %s", exc)
 
         # Fallback fire-and-forget in current loop if available
         try:

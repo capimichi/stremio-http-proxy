@@ -5,10 +5,11 @@ from injector import inject
 
 from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
 from stremio_http_proxy.task.abstract_task import AbstractTask
+from stremio_http_proxy.task_names import ENRICH_MEDIA_METADATA_TASK
 
 
 class EnrichMediaMetadataTask(AbstractTask):
-    task_name = "stremio_http_proxy.task.enrich_media_metadata_task"
+    task_name = ENRICH_MEDIA_METADATA_TASK
     name = "enrich_media_metadata"
 
     @inject
@@ -27,7 +28,7 @@ class EnrichMediaMetadataTask(AbstractTask):
         return await self.media_metadata_service.enrich_from_tmdb(media_id or imdb_id, media_type, season=season, imdb_id=imdb_id)
 
 
-@shared_task(name="stremio_http_proxy.task.enrich_media_metadata_task", bind=True, max_retries=2)
+@shared_task(name=ENRICH_MEDIA_METADATA_TASK, bind=True, max_retries=2)
 def enrich_media_metadata_task(self, media_id: int | None = None, media_type: str = "movie", season: int | None = None, imdb_id: str | None = None):
     from stremio_http_proxy.container.default_container import DefaultContainer
 

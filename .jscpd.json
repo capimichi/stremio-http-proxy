@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/kucherenko/jscpd/master/packages/jscpd/schema.json",
+  "threshold": 3,
+  "minTokens": 70,
+  "minLines": 6,
+  "reporters": ["console"],
+  "output": "var/jscpd-report",
+  "ignore": [
+    "**/.venv/**",
+    "**/__pycache__/**",
+    "**/var/**",
+    "**/alembic/versions/**",
+    "**/stremio_http_proxy.egg-info/**"
+  ],
+  "format": ["python"],
+  "gitignore": true
+}

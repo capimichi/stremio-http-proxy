@@ -207,16 +207,17 @@ def test_prefetch_skips_if_target_completed_already_reached():
 
 
 def test_schedule_prefetch_validates_and_delegates():
-    from unittest.mock import patch
+    from tests.fakes.job_queue import FakeJobQueue
 
-    queue = FakeDownloadQueueService()
+    queue = FakeJobQueue()
     service = NextEpisodePrefetchService(
         SeederUpstreamClient(),
         StreamRewriteService("http://localhost:8691", FakeCacheManager()),
-        queue,
+        FakeDownloadQueueService(),
         cache_manager=FakeCacheManager(),
         enabled=True,
         delay_seconds=120,
+        job_queue=queue,
     )
 
     # 1. Non-series is rejected
@@ -225,21 +226,13 @@ def test_schedule_prefetch_validates_and_delegates():
     # 2. Non-episode ID is rejected
     assert service.schedule_prefetch("series", "tt12345", "tv") is False
 
-    # 3. Valid series episode is scheduled via Celery
-    with patch("stremio_http_proxy.task.fetch_next_episode_task.fetch_next_episode_task.apply_async") as mock_celery:
-        assert service.schedule_prefetch("series", "tt123:1:1", "tv") is True
-        mock_celery.assert_called_once_with(
-            kwargs={"content_type": "series", "content_id": "tt123:1:1", "category": "tv"},
-            countdown=120,
-            queue="default",
-        )
+    # 3. Valid series episode is scheduled through the queue manager
+    assert service.schedule_prefetch("series", "tt123:1:1", "tv") is True
+    assert queue.calls == [("fetch_next_episode", ("series", "tt123:1:1", "tv", 120), {})]
 
-    # 4. When Celery dispatch fails, scheduling fails cleanly
-    with patch(
-        "stremio_http_proxy.task.fetch_next_episode_task.fetch_next_episode_task.apply_async",
-        side_effect=Exception("celery down"),
-    ):
-        assert service.schedule_prefetch("series", "tt123:1:1", "tv") is False
+    # 4. When the queue is down, scheduling fails cleanly
+    queue.failing = True
+    assert service.schedule_prefetch("series", "tt123:1:1", "tv") is False
 
 
 def test_prefetch_preserves_exact_upstream_order_and_allows_zero_seeders():

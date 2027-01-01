@@ -5,6 +5,7 @@ from injector import inject
 
 from stremio_http_proxy.enum.cache_entry_status_enum import CacheEntryStatusEnum
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.job_queue_manager import JobQueueError, JobQueueManager
 from stremio_http_proxy.repository.media_repository import MediaRepository
 from stremio_http_proxy.repository.media_item_repository import MediaItemRepository
 from stremio_http_proxy.repository.playback_history_repository import PlaybackHistoryRepository
@@ -24,6 +25,7 @@ class HubService:
         media_repository: MediaRepository | None = None,
         media_item_repository: MediaItemRepository | None = None,
         media_metadata_service: MediaMetadataService | None = None,
+        job_queue: JobQueueManager | None = None,
     ):
         self.playback_history_repository = playback_history_repository
         self.cache_manager = cache_manager
@@ -31,6 +33,7 @@ class HubService:
         self.media_repository = media_repository
         self.media_item_repository = media_item_repository
         self.media_metadata_service = media_metadata_service
+        self.job_queue = job_queue
 
     def get_recent_media(self, limit: int = 10) -> list[dict[str, Any]]:
         recent_records = self.playback_history_repository.list_recent(limit=limit)
@@ -224,19 +227,16 @@ class HubService:
         for ep in range(1, total_episodes + 1):
             ep_content_id = f"{clean_id}:{season}:{ep}"
             dispatched = False
-            try:
-                from stremio_http_proxy.task.fetch_media_task import fetch_media_task
-                fetch_media_task.apply_async(
-                    kwargs={
-                        "content_type": "series",
-                        "content_id": ep_content_id,
-                        "category": category,
-                    },
-                    queue="default",
-                )
-                dispatched = True
-            except Exception:
-                pass
+            if self.job_queue is not None:
+                try:
+                    self.job_queue.enqueue_fetch_media(
+                        content_type="series",
+                        content_id=ep_content_id,
+                        category=category,
+                    )
+                    dispatched = True
+                except JobQueueError:
+                    pass
 
             if not dispatched:
                 self.prefetch_service.schedule_prefetch(
@@ -275,19 +275,15 @@ class HubService:
             cat = category or ("movie" if content_type == "movie" else "tv")
 
         job_id = None
-        try:
-            from stremio_http_proxy.task.fetch_media_task import fetch_media_task
-            res = fetch_media_task.apply_async(
-                kwargs={
-                    "content_type": content_type,
-                    "content_id": full_content_id,
-                    "category": cat,
-                },
-                queue="default",
-            )
-            job_id = getattr(res, "id", None) or str(res)
-        except Exception:
-            pass
+        if self.job_queue is not None:
+            try:
+                job_id = self.job_queue.enqueue_fetch_media(
+                    content_type=content_type,
+                    content_id=full_content_id,
+                    category=cat,
+                )
+            except JobQueueError:
+                pass
 
         if not job_id:
             job_id = self.prefetch_service.schedule_prefetch(
@@ -309,12 +305,11 @@ class HubService:
 
     async def retry_stream(self, cache_key: str) -> dict[str, Any]:
         success = await self.cache_manager.reenqueue_entry(cache_key)
-        if success:
+        if success and self.job_queue is not None:
             try:
-                from stremio_http_proxy.task.download_media_task import download_media_task
-                download_media_task.apply_async(args=[cache_key], queue="downloads")
-            except Exception:
-                pass
+                self.job_queue.enqueue_download(cache_key)
+            except JobQueueError as exc:
+                logger.warning("Queue unavailable, retry of %s left queued: %s", cache_key, exc)
         return {"success": success, "cache_key": cache_key}
 
     def get_library(
@@ -395,14 +390,12 @@ class HubService:
     def _inspect_celery_tasks(self) -> list[dict[str, Any]]:
         tasks = []
         try:
-            from stremio_http_proxy.worker import celery_app
-            insp = celery_app.control.inspect(timeout=0.5)
-            if not insp:
+            if self.job_queue is None:
                 return []
-
-            active = insp.active() or {}
-            reserved = insp.reserved() or {}
-            scheduled = insp.scheduled() or {}
+            snapshot = self.job_queue.inspect_tasks(timeout=0.5)
+            active = snapshot["active"]
+            reserved = snapshot["reserved"]
+            scheduled = snapshot["scheduled"]
             now = time.time()
 
             # 1. Processing / Active tasks
@@ -479,7 +472,7 @@ class HubService:
                         "max_attempts": 3,
                         "last_error": None,
                     })
-        except Exception as exc:
+        except JobQueueError as exc:
             logger.debug("Celery inspect exception: %s", exc)
 
         return tasks

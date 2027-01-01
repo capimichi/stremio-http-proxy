@@ -1,11 +1,15 @@
 import hashlib
+import logging
 import time
 
 from injector import inject
 
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.job_queue_manager import JobQueueError, JobQueueManager
 from stremio_http_proxy.model.download_job import DownloadJob
 from stremio_http_proxy.service.media_metadata_service import MediaMetadataService
+
+logger = logging.getLogger(__name__)
 
 
 class DownloadQueueService:
@@ -16,11 +20,13 @@ class DownloadQueueService:
         max_attempts: int,
         cache_enabled: bool = True,
         media_metadata_service: MediaMetadataService | None = None,
+        job_queue: JobQueueManager | None = None,
     ):
         self.cache_manager = cache_manager
         self.max_attempts = max_attempts
         self.cache_enabled = cache_enabled
         self.media_metadata_service = media_metadata_service
+        self.job_queue = job_queue
 
     async def enqueue_download(
         self,
@@ -79,10 +85,9 @@ class DownloadQueueService:
             available_at=now,
         )
         enqueued = await self.cache_manager.enqueue_download(job)
-        if enqueued:
+        if enqueued and self.job_queue is not None:
             try:
-                from stremio_http_proxy.task.download_media_task import download_media_task
-                download_media_task.apply_async(args=[job.cache_key], queue="downloads")
-            except Exception:
-                pass
+                self.job_queue.enqueue_download(job.cache_key)
+            except JobQueueError as exc:
+                logger.warning("Queue unavailable, download %s left queued: %s", job.cache_key, exc)
         return enqueued

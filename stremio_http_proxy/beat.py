@@ -1,16 +1,28 @@
-import os
+"""Celery beat entry point. The Celery app is configured by the composition root."""
+
 import sys
 
-from stremio_http_proxy.worker import celery_app
+from celery import Celery
+
+from stremio_http_proxy.container.default_container import DefaultContainer
+from stremio_http_proxy.task_names import (
+    CLEANUP_CACHE_TASK,
+    QBITTORRENT_SYNC_TASK,
+)
+
+container = DefaultContainer.getInstance()
+celery_app: Celery = container.get(Celery)
+celery_app.conf.broker_connection_retry = True
+celery_app.conf.broker_connection_retry_on_startup = True
 
 celery_app.conf.beat_schedule = {
     "cleanup_cache": {
-        "task": "stremio_http_proxy.task.cleanup_cache_task",
+        "task": CLEANUP_CACHE_TASK,
         "schedule": 1800.0,
     },
     "qbittorrent_sync": {
-        "task": "stremio_http_proxy.task.qbittorrent_sync_task",
-        "schedule": float(os.environ.get("QBITTORRENT_SYNC_INTERVAL_SECONDS") or "30"),
+        "task": QBITTORRENT_SYNC_TASK,
+        "schedule": float(container.qbittorrent_sync_interval_seconds),
     },
 }
 

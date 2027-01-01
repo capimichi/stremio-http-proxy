@@ -4,6 +4,7 @@ from injector import inject
 from stremio_http_proxy.client.upstream_client import UpstreamClient
 from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.manager.cache_manager import CacheManager
+from stremio_http_proxy.manager.job_queue_manager import JobQueueError, JobQueueManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.service.download_queue_service import DownloadQueueService
 from stremio_http_proxy.service.file_resolver_service import FileResolverService
@@ -27,6 +28,7 @@ class NextEpisodePrefetchService:
         file_resolver_service: FileResolverService | None = None,
         redis_cache_manager: RedisCacheManager | None = None,
         race_candidates: int = 1,
+        job_queue: JobQueueManager | None = None,
     ):
         self.upstream_client = upstream_client
         self.stream_rewrite_service = stream_rewrite_service
@@ -38,6 +40,7 @@ class NextEpisodePrefetchService:
         self.file_resolver_service = file_resolver_service
         self.redis_cache_manager = redis_cache_manager
         self.race_candidates = max(1, race_candidates)
+        self.job_queue = job_queue
 
     def schedule_prefetch(
         self,
@@ -54,21 +57,18 @@ class NextEpisodePrefetchService:
             return False
         if delay_seconds is None:
             delay_seconds = self.delay_seconds
+        if self.job_queue is None:
+            return False
         try:
-            from stremio_http_proxy.task.fetch_next_episode_task import fetch_next_episode_task
-            fetch_next_episode_task.apply_async(
-                kwargs={
-                    "content_type": content_type,
-                    "content_id": content_id,
-                    "category": category,
-                },
+            self.job_queue.enqueue_fetch_next_episode(
+                content_type=content_type,
+                content_id=content_id,
+                category=category,
                 countdown=delay_seconds,
-                queue="default",
             )
             return True
-        except Exception:
-            pass
-        return False
+        except JobQueueError:
+            return False
 
     async def enqueue_next_episode(
         self,

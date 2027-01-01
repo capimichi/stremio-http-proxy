@@ -53,7 +53,7 @@ class HubController:
         self.router.add_api_route("/api/hub/streams/{cache_key:path}", self.retry_stream, methods=["POST"], dependencies=auth)
         self.router.add_api_route("/api/hub/tasks", self.get_tasks, methods=["GET"], dependencies=auth)
 
-    async def get_tasks(
+    def get_tasks(
         self,
         status: str | None = Query(default=None),
         limit: int = Query(default=20, ge=1, le=100),

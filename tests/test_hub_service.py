@@ -92,61 +92,67 @@ def test_hub_service_get_recent_media(playback_history_repo):
 
 
 def test_hub_service_cache_season(playback_history_repo):
-    from unittest.mock import patch
+    from tests.fakes.job_queue import FakeJobQueue
+
     mock_cache_manager = MagicMock()
     mock_prefetch_service = MagicMock()
+    queue = FakeJobQueue()
 
     service = HubService(
         playback_history_repository=playback_history_repo,
         cache_manager=mock_cache_manager,
         next_episode_prefetch_service=mock_prefetch_service,
+        job_queue=queue,
     )
 
-    # 1. With Celery available
-    with patch("stremio_http_proxy.task.fetch_media_task.fetch_media_task.apply_async") as mock_celery:
-        res = service.cache_season(content_id="tt999", season=2, total_episodes=5, category="tv")
-        assert res["success"] is True
-        assert res["enqueued_count"] == 5
-        assert mock_celery.call_count == 5
-        assert mock_prefetch_service.schedule_prefetch.call_count == 0
+    # 1. With the queue available each episode is dispatched, no prefetch fallback
+    res = service.cache_season(content_id="tt999", season=2, total_episodes=5, category="tv")
+    assert res["success"] is True
+    assert res["enqueued_count"] == 5
+    assert [c[1] for c in queue.calls] == [
+        ("series", f"tt999:2:{ep}", "tv") for ep in range(1, 6)
+    ]
+    assert all(c[0] == "fetch_media" for c in queue.calls)
+    assert mock_prefetch_service.schedule_prefetch.call_count == 0
 
-    # 2. Fallback to prefetch_service when Celery fails
-    with patch("stremio_http_proxy.task.fetch_media_task.fetch_media_task.apply_async", side_effect=Exception("celery down")):
-        res = service.cache_season(content_id="tt999", season=2, total_episodes=5, category="tv")
-        assert res["success"] is True
-        assert res["enqueued_count"] == 5
-        assert mock_prefetch_service.schedule_prefetch.call_count == 5
+    # 2. Fallback to prefetch_service when the queue is down
+    queue.failing = True
+    res = service.cache_season(content_id="tt999", season=2, total_episodes=5, category="tv")
+    assert res["success"] is True
+    assert res["enqueued_count"] == 5
+    assert mock_prefetch_service.schedule_prefetch.call_count == 5
 
 
 def test_hub_service_cache_episode(playback_history_repo):
-    from unittest.mock import patch
+    from tests.fakes.job_queue import FakeJobQueue
+
     mock_cache_manager = MagicMock()
     mock_prefetch_service = MagicMock()
+    queue = FakeJobQueue()
 
     service = HubService(
         playback_history_repository=playback_history_repo,
         cache_manager=mock_cache_manager,
         next_episode_prefetch_service=mock_prefetch_service,
+        job_queue=queue,
     )
 
-    # 1. With Celery available
-    with patch("stremio_http_proxy.task.fetch_media_task.fetch_media_task.apply_async") as mock_celery:
-        mock_celery.return_value = MagicMock(id="celery-job-123")
-        res = service.cache_episode(content_id="tt999", season=2, episode=4, content_type="series")
-        assert res["success"] is True
-        assert res["content_id"] == "tt999:2:4"
-        assert res["job_id"] == "celery-job-123"
-        mock_celery.assert_called_once()
-        assert mock_prefetch_service.schedule_prefetch.call_count == 0
+    # 1. With the queue available the job id comes from the enqueue
+    res = service.cache_episode(content_id="tt999", season=2, episode=4, content_type="series")
+    assert res["success"] is True
+    assert res["content_id"] == "tt999:2:4"
+    assert res["job_id"] == "job-1"
+    assert queue.calls == [("fetch_media", ("series", "tt999:2:4", "tv"), {})]
+    assert mock_prefetch_service.schedule_prefetch.call_count == 0
 
-    # 2. Fallback to prefetch_service
+    # 2. Fallback to prefetch_service when the queue is down
+    queue.failing = True
     mock_prefetch_service.schedule_prefetch.return_value = True
-    with patch("stremio_http_proxy.task.fetch_media_task.fetch_media_task.apply_async", side_effect=Exception("celery down")):
-        res = service.cache_episode(content_id="tt999", season=2, episode=4, content_type="series")
-        assert res["success"] is True
-        assert res["content_id"] == "tt999:2:4"
-        assert res["job_id"] is True
-        mock_prefetch_service.schedule_prefetch.assert_called_once()
+    res = service.cache_episode(content_id="tt999", season=2, episode=4, content_type="series")
+    assert res["success"] is True
+    assert res["content_id"] == "tt999:2:4"
+    assert res["job_id"] is True
+    mock_prefetch_service.schedule_prefetch.assert_called_once()
 
 
 def test_hub_service_library(db_manager, playback_history_repo):
@@ -373,17 +379,20 @@ async def test_hub_service_retry_stream(playback_history_repo):
     mock_cache_manager = MagicMock()
     mock_cache_manager.reenqueue_entry = AsyncMock(return_value=True)
 
+    from tests.fakes.job_queue import FakeJobQueue
+
+    queue = FakeJobQueue()
     service = HubService(
         playback_history_repository=playback_history_repo,
         cache_manager=mock_cache_manager,
         next_episode_prefetch_service=MagicMock(),
+        job_queue=queue,
     )
 
-    with patch("stremio_http_proxy.task.download_media_task.download_media_task.apply_async") as mock_apply:
-        res = await service.retry_stream("hash:1")
-        assert res["success"] is True
-        assert res["cache_key"] == "hash:1"
-        mock_apply.assert_called_once_with(args=["hash:1"], queue="downloads")
+    res = await service.retry_stream("hash:1")
+    assert res["success"] is True
+    assert res["cache_key"] == "hash:1"
+    assert queue.calls == [("download", ("hash:1",), {})]
     mock_cache_manager.reenqueue_entry.assert_awaited_once_with("hash:1")
 
 

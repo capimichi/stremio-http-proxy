@@ -11,6 +11,7 @@ from stremio_http_proxy.helper.file_match_helper import build_file_target
 from stremio_http_proxy.model.download_job import DownloadJob
 from stremio_http_proxy.model.qbittorrent_file import QbittorrentFile
 from stremio_http_proxy.model.qbittorrent_torrent import QbittorrentTorrent
+from stremio_http_proxy.model.torrent_timings import TorrentTimings
 from stremio_http_proxy.service.torrent_download_service import (
     TorrentDownloadError,
     TorrentDownloadService,
@@ -497,6 +498,7 @@ class SyncQb(FakeQb):
             self.torrents[h] = t.model_copy(update={"state": state})
 
 
+
 class Env:
     """Shared fixtures for sync tests."""
 
@@ -550,13 +552,11 @@ class Env:
 @pytest.fixture
 def sync_env(tmp_path, monkeypatch):
     def _build(qb, **kw):
-        optimized = []
-        monkeypatch.setattr(
-            "stremio_http_proxy.service.torrent_download_service._enqueue_optimize",
-            lambda key: optimized.append(key) or True,
-        )
-        env = Env(tmp_path, qb, **kw)
-        env.optimized = optimized
+        from tests.fakes.job_queue import FakeJobQueue
+
+        queue = FakeJobQueue()
+        env = Env(tmp_path, qb, job_queue=queue, **kw)
+        env.optimized = queue.optimized
         return env
     return _build
 
@@ -863,7 +863,7 @@ async def test_sync_on_download_failed_only_when_try_mark_failed_true(sync_env, 
 @pytest.mark.asyncio
 async def test_sync_loser_cancelled_only_when_target_reached(sync_env):
     qb = SyncQb()
-    env = sync_env(qb, race_target=2)
+    env = sync_env(qb, timings=TorrentTimings(race_target=2))
     k1 = await env.add_entry("a" * 40, 1, race_group="tt9:1:1")
     k2 = await env.add_entry("b" * 40, 1, race_group="tt9:1:1")
     for h, key in (("a" * 40, k1), ("b" * 40, k2)):
@@ -888,7 +888,7 @@ async def test_sync_loser_cancelled_only_when_target_reached(sync_env):
 @pytest.mark.asyncio
 async def test_sync_cancels_loser_when_winner_completes(sync_env):
     qb = SyncQb()
-    env = sync_env(qb, race_target=1)
+    env = sync_env(qb, timings=TorrentTimings(race_target=1))
     k1 = await env.add_entry("a" * 40, 1, race_group="tt9:1:1")
     k2 = await env.add_entry("b" * 40, 1, race_group="tt9:1:1")
     env.write_for("a" * 40, 1, "S01E01.mkv")
@@ -949,7 +949,7 @@ async def test_sync_adopted_raised_priority_released_on_failure(sync_env):
 @pytest.mark.asyncio
 async def test_sync_metadata_timeout_fails_entry_and_deletes_owned(sync_env):
     qb = SyncQb()
-    env = sync_env(qb, metadata_timeout_seconds=10)
+    env = sync_env(qb, timings=TorrentTimings(metadata_timeout_seconds=10))
     key = await env.add_entry("a" * 40, 1)
     env.cm._write_entry(key, env.cm.get_entry(key).model_copy(update={"claimed_at": time.time() - 100}))
     qb.torrents["a" * 40] = _owned_torrent(state="metaDL", has_metadata=False)
@@ -1011,7 +1011,7 @@ async def test_sync_delete_failure_leaves_torrent_for_next_pass(sync_env):
 @pytest.mark.asyncio
 async def test_sync_orphan_owned_deleted_only_after_grace_and_adopted_detagged(sync_env):
     qb = SyncQb()
-    env = sync_env(qb, orphan_grace_seconds=600)
+    env = sync_env(qb, timings=TorrentTimings(orphan_grace_seconds=600))
     now = int(time.time())
     qb.torrents["c" * 40] = make_torrent("c" * 40, ["stremio-proxy:owned"], state="stoppedDL", added_on=now)
     qb.torrents["d" * 40] = make_torrent("d" * 40, ["stremio-proxy:owned"], state="stoppedDL", added_on=now - 3600)

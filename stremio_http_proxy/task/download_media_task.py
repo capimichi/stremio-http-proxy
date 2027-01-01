@@ -18,12 +18,13 @@ from stremio_http_proxy.manager.cache_manager import CacheManager
 from stremio_http_proxy.manager.redis_cache_manager import RedisCacheManager
 from stremio_http_proxy.service.torrent_download_service import TorrentDownloadService
 from stremio_http_proxy.task.abstract_task import AbstractTask
+from stremio_http_proxy.task_names import DOWNLOAD_MEDIA_TASK
 
 logger = logging.getLogger(__name__)
 
 
 class DownloadMediaTask(AbstractTask):
-    task_name = "stremio_http_proxy.task.download_media_task"
+    task_name = DOWNLOAD_MEDIA_TASK
     name = "download_media"
 
     DOWNLOAD_LOCK_KEY_PREFIX = "download:lock"
@@ -347,16 +348,16 @@ class DownloadMediaTask(AbstractTask):
 
     def _on_download_completed(self, cache_key: str, size_bytes: int) -> None:
         self.cache_manager.mark_optimizing(cache_key, size_bytes)
-        try:
-            from stremio_http_proxy.task.optimize_media_task import optimize_media_task
-            optimize_media_task.apply_async(args=[cache_key], queue="transcode")
-            self.logger.info("Enqueued optimize_media_task for %s", cache_key)
-        except Exception as e:
-            self.logger.warning("Failed to dispatch optimize_media_task for %s: %s; falling back to ready", cache_key, e)
-            self.cache_manager.mark_ready(cache_key, size_bytes)
+        if self.torrent_download_service is not None:
+            self.torrent_download_service.request_optimization(cache_key, size_bytes)
+            return
+        # Task built standalone without the service: deliver the same outcome
+        # the service's fallback would (READY) instead of leaving it optimizing.
+        self.logger.warning("No torrent download service wired; marking %s ready", cache_key)
+        self.cache_manager.mark_ready(cache_key, size_bytes)
 
 
-@shared_task(name="stremio_http_proxy.task.download_media_task", bind=True, max_retries=None)
+@shared_task(name=DOWNLOAD_MEDIA_TASK, bind=True, max_retries=None)
 def download_media_task(self, cache_key: str):
     from stremio_http_proxy.container.default_container import DefaultContainer
 
